@@ -1,0 +1,4215 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>寒霜启示录 - Whiteout Survival</title>
+<style>
+* { margin: 0; padding: 0; box-sizing: border-box; }
+html, body { width: 100%; height: 100%; overflow: hidden; background: #000; touch-action: none; }
+canvas { display: block; }
+#gameCanvas { width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="gameCanvas"></canvas>
+<script>
+// ============================================================
+// 寒霜启示录 - Frost Survival (Whiteout Survival Fan Remake)
+// 基于游玩截图的还原版本
+// ============================================================
+
+const canvas = document.getElementById('gameCanvas');
+const ctx = canvas.getContext('2d');
+
+// --- 画布自适应 ---
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// --- 常量 ---
+const TILE = 40;
+const ISO_ANGLE = Math.PI / 6; // 30度等轴测
+
+// --- 工具函数 ---
+function lerp(a, b, t) { return a + (b - a) * t; }
+function dist(x1, y1, x2, y2) { return Math.sqrt((x1-x2)**2 + (y1-y2)**2); }
+function rand(a, b) { return Math.random() * (b - a) + a; }
+function randInt(a, b) { return Math.floor(rand(a, b + 1)); }
+function clamp(v, mn, mx) { return Math.max(mn, Math.min(mx, v)); }
+
+// --- 游戏状态 ---
+const game = {
+  time: 0,
+  dt: 0,
+  camera: { x: 0, y: 0, zoom: 1.5 },
+  state: 'playing', // playing, gameover, building
+  snow: [],
+  worldWidth: 3000,
+  worldHeight: 3000,
+};
+
+// --- 资源系统 ---
+const resources = {
+  wood: 0,
+  meat: 0,
+  gold: 0,
+};
+
+// --- 雪花粒子 ---
+function initSnow() {
+  for (let i = 0; i < 120; i++) {
+    game.snow.push({
+      x: rand(0, canvas.width),
+      y: rand(0, canvas.height),
+      r: rand(1, 3.5),
+      speed: rand(20, 60),
+      drift: rand(-15, 15),
+      opacity: rand(0.3, 0.8),
+    });
+  }
+}
+initSnow();
+
+function updateSnow(dt) {
+  game.snow.forEach(s => {
+    s.y += s.speed * dt;
+    s.x += s.drift * dt;
+    if (s.y > canvas.height + 10) { s.y = -10; s.x = rand(0, canvas.width); }
+    if (s.x < -10) s.x = canvas.width + 10;
+    if (s.x > canvas.width + 10) s.x = -10;
+  });
+}
+
+function drawSnow() {
+  game.snow.forEach(s => {
+    ctx.beginPath();
+    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(255,255,255,${s.opacity})`;
+    ctx.fill();
+  });
+}
+
+// --- 等轴测变换 ---
+function worldToScreen(wx, wy) {
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  const z = game.camera.zoom;
+  // 等轴测投影
+  const isoX = (wx - wy) * 0.7;
+  const isoY = (wx + wy) * 0.4;
+  // 相机也做等轴测投影
+  const camIsoX = (game.camera.x - game.camera.y) * 0.7;
+  const camIsoY = (game.camera.x + game.camera.y) * 0.4;
+  return {
+    x: cx + (isoX - camIsoX) * z,
+    y: cy + (isoY - camIsoY) * z
+  };
+}
+
+function screenToWorld(sx, sy) {
+  const cx = canvas.width / 2;
+  const cy = canvas.height / 2;
+  const z = game.camera.zoom;
+  // 相机的等轴测投影
+  const camIsoX = (game.camera.x - game.camera.y) * 0.7;
+  const camIsoY = (game.camera.x + game.camera.y) * 0.4;
+  // 反向：从屏幕坐标获得等轴测坐标
+  const isoX = (sx - cx) / z + camIsoX;
+  const isoY = (sy - cy) / z + camIsoY;
+  // isoX = (wx - wy) * 0.7
+  // isoY = (wx + wy) * 0.4
+  const diff = isoX / 0.7;  // wx - wy
+  const sum  = isoY / 0.4;  // wx + wy
+  const wx = (sum + diff) / 2;
+  const wy = (sum - diff) / 2;
+  return { x: wx, y: wy };
+}
+
+// --- 玩家（移动火炉车） ---
+const player = {
+  x: 0, y: 0,
+  speed: 180,
+  hp: 100, maxHp: 100,
+  attackRange: 120,
+  attackDamage: 20,
+  attackCd: 0,
+  attackCdMax: 0.6,
+  isMoving: false,
+  facing: { x: 0, y: -1 },
+  // 火炉特效
+  firePhase: 0,
+  smokeParticles: [],
+  // 自动采集
+  autoChopCd: 0,
+  autoChopCdMax: 1.2,   // 每1.2秒自动砍一棵（一碰即倒）
+  autoChopRange: 80,    // 自动砍树范围
+  autoMineCd: 0,
+  autoMineCdMax: 0.8,   // 每0.8秒挖一下
+  autoMineRange: 65,
+  autoBuildCd: 0,
+  autoBuildCdMax: 0.2,  // 每0.2秒检查自动放置材料（更快建造）
+  // 车身资源视觉
+  cargoAnim: 0,         // 货物晃动动画
+};
+
+// --- 虚拟摇杆 ---
+const joystick = {
+  active: false,
+  baseX: 0, baseY: 0,
+  tipX: 0, tipY: 0,
+  dirX: 0, dirY: 0,
+  radius: 55,
+  outerRadius: 70,
+  visible: false,
+  touchId: null,
+};
+
+// --- 营地系统 ---
+const camp = {
+  x: 0, y: 0,
+  // 菱形围栏顶点 (相对营地中心)
+  fenceSize: 180,
+  buildings: [],
+  buildSpots: [], // 可建造位置
+  level: 1, // 营地等级
+  expanded: false, // 是否已扩展
+  hp: 500, maxHp: 500, // 营地血量（较高）
+  healRate: 0.5, // 每秒回血量（基础）
+};
+
+// 车辆升级状态
+const vehicleUpgrade = {
+  level: 1, // 1=普通, 2=强化, 3=豪华
+  maxLevel: 3,
+};
+
+// 初始化建筑位
+function initCamp() {
+  // 初始无建筑，只有两个待建造的位置 (一阶段)
+  // 金矿站：造好后会有NPC自动去采金矿
+  camp.buildSpots.push({
+    x: -60, y: -40,
+    built: false,
+    buildType: 'goldMineStation',
+    cost: { wood: 25, meat: 0, gold: 0 },
+    deposited: { wood: 0, meat: 0, gold: 0 },
+    label: '金矿站',
+    desc: '建成后派人采金',
+    phase: 1, // 第一阶段建筑
+  });
+  // 箭塔：造好后会有NPC上去射箭
+  camp.buildSpots.push({
+    x: 60, y: -40,
+    built: false,
+    buildType: 'archerTower',
+    cost: { wood: 25, meat: 15, gold: 0 },
+    deposited: { wood: 0, meat: 0, gold: 0 },
+    label: '箭塔',
+    desc: '建成后派人射箭',
+    phase: 1,
+  });
+}
+
+// 检查是否可以扩展营地
+function checkCampExpansion() {
+  if (camp.expanded) return;
+  // 所有第一阶段建筑都造完了？
+  const phase1Spots = camp.buildSpots.filter(s => s.phase === 1);
+  const allBuilt = phase1Spots.every(s => s.built);
+  if (!allBuilt) return;
+
+  // 扩展营地！
+  camp.expanded = true;
+  camp.level = 2;
+  camp.fenceSize = 240; // 营地变大
+
+  spawnFloatingText(camp.x, camp.y - 40, '🏰 营地升级! 新建筑解锁!', '#00ffcc');
+  spawnFloatingText(camp.x, camp.y - 60, '围栏已扩大!', '#88ddff');
+
+  // 解锁第二阶段建筑位
+  camp.buildSpots.push({
+    x: -90, y: 40,
+    built: false,
+    buildType: 'goldMineStation2',
+    cost: { wood: 40, meat: 10, gold: 30 },
+    deposited: { wood: 0, meat: 0, gold: 0 },
+    label: '高级矿站',
+    desc: '更高效的金矿采集',
+    phase: 2,
+  });
+  camp.buildSpots.push({
+    x: 90, y: 40,
+    built: false,
+    buildType: 'archerTower2',
+    cost: { wood: 35, meat: 20, gold: 25 },
+    deposited: { wood: 0, meat: 0, gold: 0 },
+    label: '重型箭塔',
+    desc: '伤害更高射程更远',
+    phase: 2,
+  });
+  camp.buildSpots.push({
+    x: 0, y: 60,
+    built: false,
+    buildType: 'vehicleWorkshop',
+    cost: { wood: 50, meat: 25, gold: 40 },
+    deposited: { wood: 0, meat: 0, gold: 0 },
+    label: '改装工坊',
+    desc: '升级你的火炉车!',
+    phase: 2,
+  });
+  camp.buildSpots.push({
+    x: 0, y: -60,
+    built: false,
+    buildType: 'healStation',
+    cost: { wood: 30, meat: 30, gold: 20 },
+    deposited: { wood: 0, meat: 0, gold: 0 },
+    label: '医疗站',
+    desc: '大幅加快营地回血',
+    phase: 2,
+  });
+}
+
+// --- 世界物体 ---
+const worldObjects = {
+  trees: [],
+  rocks: [],
+  resources: [], // 掉落的可拾取资源
+  enemies: [],
+  arrows: [],
+  damageNumbers: [],
+  floatingTexts: [],
+};
+
+// --- AI 敌方营地系统 ---
+const aiCamps = [];
+
+function initAICamps() {
+  const campPositions = [
+    { x: 300, y: -250, name: '北方部落', color: '#cc4444' },
+    { x: -300, y: 250, name: '南方蛮族', color: '#44aa44' },
+  ];
+  campPositions.forEach((pos, idx) => {
+    aiCamps.push({
+      x: pos.x, y: pos.y,
+      name: pos.name,
+      color: pos.color,
+      fenceSize: 120, // 比玩家营地小，但更大更威严
+      resources: { wood: randInt(20, 50), meat: randInt(10, 30), gold: randInt(40, 100) },
+      hasArcher: true, // AI也有箭塔防御
+      // AI NPC列表
+      npcs: [],
+      // 进攻倒计时 - 非常频繁进攻
+      raidCd: rand(10, 18), // 10~18秒后发起第一次进攻
+      raidCdMax: rand(10, 18), // 之后每10~18秒进攻一次（更频繁）
+      raiding: false,
+      // 营地存活 - 大幅增强
+      hp: 500, maxHp: 500,
+      destroyed: false,
+    });
+    // 每个AI营地生成7个NPC（更多兵力，更强大）
+    for (let n = 0; n < 7; n++) {
+      aiCamps[idx].npcs.push(createAINPC(pos.x, pos.y, pos.color, idx));
+    }
+  });
+}
+
+function createAINPC(campX, campY, color, campIdx) {
+  return {
+    x: campX + rand(-30, 30),
+    y: campY + rand(-30, 30),
+    campIdx: campIdx,
+    hp: 60, maxHp: 60,
+    speed: 80,
+    damage: 15,
+    attackRange: 45,
+    attackCd: 0, attackCdMax: 0.7,
+    state: 'idle', // idle, gatherWood, huntBear, returnHome, raid, dead
+    target: null,
+    facing: rand(0, Math.PI * 2),
+    animPhase: 0,
+    taskCd: rand(3, 8),
+    carryType: null,
+    carryAmount: 0,
+    deathTimer: 0,
+    color: color,
+    isVehicle: true, // 敌人也是火炉车
+    firePhase: rand(0, Math.PI * 2),
+    cargoAnim: rand(0, Math.PI * 2),
+  };
+}
+
+function initWorld() {
+  // 生成森林群落 - 密集成堆，分布集中
+  const treePatterns = [
+    // 近距离密集树林（玩家附近好采集）
+    { cx: 200, cy: 80, count: 40, spread: 60, type: 'pine' },
+    { cx: 250, cy: -120, count: 35, spread: 55, type: 'pine' },
+    { cx: -180, cy: -200, count: 35, spread: 55, type: 'pine' },
+    { cx: -200, cy: 150, count: 30, spread: 50, type: 'pine' },
+    // 中距离密集树林
+    { cx: 0, cy: -380, count: 50, spread: 70, type: 'pine' },
+    { cx: -380, cy: 0, count: 40, spread: 60, type: 'pine' },
+    { cx: 380, cy: -80, count: 35, spread: 55, type: 'pine' },
+    { cx: -280, cy: 280, count: 30, spread: 50, type: 'pine' },
+    { cx: 280, cy: 300, count: 30, spread: 50, type: 'pine' },
+    // 远距离大丛林
+    { cx: 0, cy: 480, count: 45, spread: 65, type: 'pine' },
+    { cx: -480, cy: -280, count: 35, spread: 55, type: 'pine' },
+    { cx: 480, cy: 280, count: 35, spread: 55, type: 'pine' },
+  ];
+  treePatterns.forEach(p => {
+    for (let i = 0; i < p.count; i++) {
+      const tx = p.cx + rand(-p.spread, p.spread);
+      const ty = p.cy + rand(-p.spread, p.spread);
+      // 避开营地
+      if (dist(tx, ty, 0, 0) < 200) continue;
+      worldObjects.trees.push({
+        x: tx, y: ty,
+        size: rand(18, 30),
+        snowCap: rand(0.5, 0.9),
+        sway: rand(0, Math.PI * 2),
+        swaySpeed: rand(0.3, 0.8),
+        hp: 1, maxHp: 1,  // 一碰即倒
+        woodDrop: randInt(2, 4),  // 每棵掉2~4（减半）
+        fallAnim: 0,  // 倒地动画
+        fallDir: 0,
+      });
+    }
+  });
+
+  // 石头
+  for (let i = 0; i < 15; i++) {
+    const rx = rand(-600, 600);
+    const ry = rand(-600, 600);
+    if (dist(rx, ry, 0, 0) < 180) continue;
+    worldObjects.rocks.push({
+      x: rx, y: ry,
+      size: rand(12, 22),
+      goldDrop: randInt(5, 15),
+      hp: 5,
+    });
+  }
+
+  // 初始敌人 (北极熊)
+  spawnEnemies();
+}
+
+function spawnEnemies() {
+  // 在营地外围生成北极熊 - 成堆出现，集中在几个区域
+  const bearCount = 14 + Math.floor(resources.wood / 150);
+  const current = worldObjects.enemies.filter(e => e.type === 'bear').length;
+  // 熊群中心点（集中区域）
+  const bearClusters = [
+    { x: 350, y: 150, spread: 60 },
+    { x: -350, y: -150, spread: 60 },
+    { x: 150, y: 350, spread: 55 },
+    { x: -150, y: -350, spread: 55 },
+    { x: -400, y: 200, spread: 50 },
+    { x: 400, y: -200, spread: 50 },
+  ];
+  for (let i = current; i < Math.min(bearCount, 24); i++) {
+    // 随机选一个集群中心
+    const cluster = bearClusters[i % bearClusters.length];
+    const bx = cluster.x + rand(-cluster.spread, cluster.spread);
+    const by = cluster.y + rand(-cluster.spread, cluster.spread);
+    // 避开营地中心
+    if (dist(bx, by, 0, 0) < 180) continue;
+    worldObjects.enemies.push({
+      type: 'bear',
+      x: bx,
+      y: by,
+      hp: 30, maxHp: 30,
+      speed: 30,
+      damage: 12,
+      attackRange: 35,
+      attackCd: 0, attackCdMax: 1.2,
+      aggroRange: 150,
+      state: 'wander',
+      wanderTarget: null,
+      wanderCd: 0,
+      meatDrop: randInt(8, 18),
+      deathTimer: 0,
+      facing: rand(0, Math.PI * 2),
+      animPhase: 0,
+    });
+  }
+}
+
+// --- 拾取物 ---
+function spawnDrop(x, y, type, amount) {
+  worldObjects.resources.push({
+    x: x + rand(-20, 20),
+    y: y + rand(-20, 20),
+    type: type, // 'wood', 'meat', 'gold'
+    amount: amount,
+    lifetime: 30,
+    bobPhase: rand(0, Math.PI * 2),
+    collected: false,
+    magnetRange: 70,
+  });
+}
+
+// --- 箭矢 ---
+function spawnArrow(fromX, fromY, toX, toY, damage) {
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  const d = Math.sqrt(dx*dx + dy*dy);
+  worldObjects.arrows.push({
+    x: fromX, y: fromY,
+    vx: (dx / d) * 300,
+    vy: (dy / d) * 300,
+    damage: damage,
+    lifetime: 2,
+    trail: [],
+    fromTower: false,
+    isHeavy: false,
+  });
+}
+
+// 箭塔专用箭矢（更大更亮）
+function spawnTowerArrow(fromX, fromY, toX, toY, isHeavy) {
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  const d = Math.sqrt(dx*dx + dy*dy);
+  const speed = isHeavy ? 350 : 300;
+  worldObjects.arrows.push({
+    x: fromX, y: fromY,
+    vx: (dx / d) * speed,
+    vy: (dy / d) * speed,
+    damage: 0,
+    lifetime: 2,
+    trail: [],
+    fromTower: true,
+    isHeavy: isHeavy,
+  });
+}
+
+// 击中闪光效果
+const hitFlashes = [];
+function spawnHitFlash(x, y) {
+  hitFlashes.push({
+    x, y,
+    age: 0,
+    lifetime: 0.4,
+    size: rand(15, 25),
+  });
+}
+
+// --- 伤害数字 ---
+function spawnDamageNumber(x, y, value, color = '#ff4444') {
+  worldObjects.damageNumbers.push({
+    x, y, value: Math.floor(value), color,
+    lifetime: 1, age: 0,
+    vy: -40,
+  });
+}
+
+function spawnFloatingText(x, y, text, color = '#ffffff') {
+  worldObjects.floatingTexts.push({
+    x, y, text, color,
+    lifetime: 1.5, age: 0,
+    vy: -30,
+  });
+}
+
+// ============================================================
+// 输入处理
+// ============================================================
+const input = {
+  touches: {},
+  mouseDown: false,
+  mouseX: 0, mouseY: 0,
+  tapTarget: null,
+};
+
+canvas.addEventListener('touchstart', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    input.touches[t.identifier] = { x: t.clientX, y: t.clientY, startX: t.clientX, startY: t.clientY };
+    // 先尝试点击交互
+    const clickHandled = handleTap(t.clientX, t.clientY);
+    if (clickHandled) continue;
+    // 摇杆区域: 左下角区域
+    if (t.clientX < canvas.width * 0.4 && t.clientY > canvas.height * 0.5 && !joystick.active) {
+      joystick.active = true;
+      joystick.visible = true;
+      joystick.touchId = t.identifier;
+      joystick.baseX = t.clientX;
+      joystick.baseY = t.clientY;
+      joystick.tipX = t.clientX;
+      joystick.tipY = t.clientY;
+    }
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchmove', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    if (input.touches[t.identifier]) {
+      input.touches[t.identifier].x = t.clientX;
+      input.touches[t.identifier].y = t.clientY;
+    }
+    if (joystick.active && t.identifier === joystick.touchId) {
+      joystick.tipX = t.clientX;
+      joystick.tipY = t.clientY;
+      const dx = joystick.tipX - joystick.baseX;
+      const dy = joystick.tipY - joystick.baseY;
+      const d = Math.sqrt(dx * dx + dy * dy);
+      if (d > 0) {
+        joystick.dirX = dx / d;
+        joystick.dirY = dy / d;
+      }
+    }
+  }
+}, { passive: false });
+
+canvas.addEventListener('touchend', (e) => {
+  e.preventDefault();
+  for (const t of e.changedTouches) {
+    delete input.touches[t.identifier];
+    if (joystick.active && t.identifier === joystick.touchId) {
+      joystick.active = false;
+      joystick.visible = false;
+      joystick.dirX = 0;
+      joystick.dirY = 0;
+      joystick.touchId = null;
+    }
+  }
+}, { passive: false });
+
+// 鼠标支持 (PC)
+canvas.addEventListener('mousedown', (e) => {
+  // 先尝试点击交互（树、石头、建筑等），如果成功就不触发摇杆
+  const clickHandled = handleTap(e.clientX, e.clientY);
+  if (clickHandled) return;
+
+  // 只有在屏幕左下角区域才触发摇杆
+  if (e.clientX < canvas.width * 0.35 && e.clientY > canvas.height * 0.55) {
+    joystick.active = true;
+    joystick.visible = true;
+    joystick.baseX = e.clientX;
+    joystick.baseY = e.clientY;
+    joystick.tipX = e.clientX;
+    joystick.tipY = e.clientY;
+    input.mouseDown = true;
+  }
+});
+
+// 也监听click事件作为备份（有些环境只触发click）
+canvas.addEventListener('click', (e) => {
+  if (!joystick.active) {
+    handleTap(e.clientX, e.clientY);
+  }
+});
+
+canvas.addEventListener('mousemove', (e) => {
+  input.mouseX = e.clientX;
+  input.mouseY = e.clientY;
+  if (input.mouseDown && joystick.active) {
+    joystick.tipX = e.clientX;
+    joystick.tipY = e.clientY;
+    const dx = joystick.tipX - joystick.baseX;
+    const dy = joystick.tipY - joystick.baseY;
+    const d = Math.sqrt(dx * dx + dy * dy);
+    if (d > 0) {
+      joystick.dirX = dx / d;
+      joystick.dirY = dy / d;
+    }
+  }
+});
+
+canvas.addEventListener('mouseup', () => {
+  input.mouseDown = false;
+  joystick.active = false;
+  joystick.visible = false;
+  joystick.dirX = 0;
+  joystick.dirY = 0;
+});
+
+// 键盘支持
+const keys = {};
+window.addEventListener('keydown', (e) => { keys[e.key.toLowerCase()] = true; });
+window.addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+
+function getKeyboardDir() {
+  let dx = 0, dy = 0;
+  if (keys['w'] || keys['arrowup']) dy -= 1;
+  if (keys['s'] || keys['arrowdown']) dy += 1;
+  if (keys['a'] || keys['arrowleft']) dx -= 1;
+  if (keys['d'] || keys['arrowright']) dx += 1;
+  if (dx || dy) {
+    const d = Math.sqrt(dx*dx + dy*dy);
+    return { x: dx/d, y: dy/d };
+  }
+  return null;
+}
+
+// --- 点击交互 ---
+function handleTap(sx, sy) {
+  const world = screenToWorld(sx, sy);
+
+  // 检查是否点击了建造位（投放材料）
+  for (const spot of camp.buildSpots) {
+    if (spot.built) continue;
+    const bx = camp.x + spot.x;
+    const by = camp.y + spot.y;
+    if (dist(world.x, world.y, bx, by) < 45) {
+      if (dist(player.x, player.y, bx, by) < 80) {
+        depositToSpot(spot);
+      } else {
+        spawnFloatingText(bx, by, '走近一些!', '#ffaa00');
+      }
+      return true;
+    }
+  }
+
+  // 检查是否点击了建筑 (升级)
+  for (const b of camp.buildings) {
+    const bx = camp.x + b.x;
+    const by = camp.y + b.y;
+    if (dist(world.x, world.y, bx, by) < 45) {
+      tryUpgrade(b);
+      return true;
+    }
+  }
+
+  // 检查是否点击了金矿石 - 增大点击范围到40，交互距离到100
+  for (const r of worldObjects.rocks) {
+    if (dist(world.x, world.y, r.x, r.y) < 40 && r.hp > 0) {
+      if (dist(player.x, player.y, r.x, r.y) < 100) {
+        mineRock(r);
+      } else {
+        spawnFloatingText(r.x, r.y, '太远了!', '#ffaa00');
+      }
+      return true;
+    }
+  }
+
+  // 检查是否点击了树 - 增大点击范围到40，交互距离到100
+  for (const t of worldObjects.trees) {
+    if (dist(world.x, world.y, t.x, t.y) < 40 && t.hp > 0) {
+      if (dist(player.x, player.y, t.x, t.y) < 100) {
+        chopTree(t);
+      } else {
+        spawnFloatingText(t.x, t.y, '太远了!', '#ffaa00');
+      }
+      return true;
+    }
+  }
+
+  return false;
+}
+
+// --- 投放材料（分批建造） ---
+function depositToSpot(spot) {
+  if (spot.built) return;
+  const cost = spot.cost;
+  const dep = spot.deposited;
+  let deposited = false;
+
+  // 尝试投放木材
+  if (dep.wood < (cost.wood || 0) && resources.wood > 0) {
+    const canDeposit = Math.min(resources.wood, (cost.wood || 0) - dep.wood);
+    const toDeposit = Math.min(canDeposit, 25); // 每次最多放25个（大幅加速建造）
+    dep.wood += toDeposit;
+    resources.wood -= toDeposit;
+    deposited = true;
+    spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 10, `+${toDeposit} 🪵`, '#88cc44');
+  }
+
+  // 尝试投放肉类
+  if (dep.meat < (cost.meat || 0) && resources.meat > 0) {
+    const canDeposit = Math.min(resources.meat, (cost.meat || 0) - dep.meat);
+    const toDeposit = Math.min(canDeposit, 25);
+    dep.meat += toDeposit;
+    resources.meat -= toDeposit;
+    deposited = true;
+    spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 25, `+${toDeposit} 🥩`, '#ff6666');
+  }
+
+  // 尝试投放金子
+  if (dep.gold < (cost.gold || 0) && resources.gold > 0) {
+    const canDeposit = Math.min(resources.gold, (cost.gold || 0) - dep.gold);
+    const toDeposit = Math.min(canDeposit, 25);
+    dep.gold += toDeposit;
+    resources.gold -= toDeposit;
+    deposited = true;
+    spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 40, `+${toDeposit} 💰`, '#FFD700');
+  }
+
+  if (!deposited) {
+    // 检查是否材料已满
+    const woodDone = dep.wood >= (cost.wood || 0);
+    const meatDone = dep.meat >= (cost.meat || 0);
+    const goldDone = dep.gold >= (cost.gold || 0);
+    if (!woodDone || !meatDone || !goldDone) {
+      let needed = '';
+      if (!woodDone) needed += `还需 🪵${(cost.wood||0) - dep.wood} `;
+      if (!meatDone) needed += `还需 🥩${(cost.meat||0) - dep.meat} `;
+      if (!goldDone) needed += `还需 💰${(cost.gold||0) - dep.gold}`;
+      spawnFloatingText(camp.x + spot.x, camp.y + spot.y, needed, '#ffaa44');
+    }
+  }
+
+  // 检查是否建造完成
+  const woodOk = dep.wood >= (cost.wood || 0);
+  const meatOk = dep.meat >= (cost.meat || 0);
+  const goldOk = dep.gold >= (cost.gold || 0);
+  if (woodOk && meatOk && goldOk) {
+    completeBuild(spot);
+  }
+}
+
+function completeBuild(spot) {
+  spot.built = true;
+  spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 10, `${spot.label} 建造完成!`, '#00ff88');
+
+  const newBuilding = {
+    type: spot.buildType,
+    x: spot.x, y: spot.y,
+    level: 1,
+    hp: 200, maxHp: 200,
+  };
+
+  if (spot.buildType === 'archerTower') {
+    newBuilding.attackRange = 220;
+    newBuilding.attackCd = 0;
+    newBuilding.attackCdMax = 1.2;
+    newBuilding.attackDamage = 20;
+    newBuilding.npcAnim = 0;
+  }
+
+  if (spot.buildType === 'archerTower2') {
+    newBuilding.attackRange = 280; // 更远射程
+    newBuilding.attackCd = 0;
+    newBuilding.attackCdMax = 0.8; // 更快射速
+    newBuilding.attackDamage = 35; // 更高伤害
+    newBuilding.npcAnim = 0;
+  }
+
+  if (spot.buildType === 'goldMineStation') {
+    newBuilding.mineRate = 2;
+    newBuilding.mineCd = 0;
+    newBuilding.mineCdMax = 3;
+    newBuilding.npcAnim = 0;
+    newBuilding.npcX = 0;
+    newBuilding.npcPhase = 0;
+  }
+
+  if (spot.buildType === 'goldMineStation2') {
+    newBuilding.mineRate = 5; // 更高产出
+    newBuilding.mineCd = 0;
+    newBuilding.mineCdMax = 2; // 更快产出
+    newBuilding.npcAnim = 0;
+    newBuilding.npcX = 0;
+    newBuilding.npcPhase = 0;
+  }
+
+  if (spot.buildType === 'vehicleWorkshop') {
+    newBuilding.npcAnim = 0;
+    // 建造完成后升级车辆！
+    vehicleUpgrade.level = Math.min(vehicleUpgrade.level + 1, vehicleUpgrade.maxLevel);
+    spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 30, '🚗 车辆已升级!', '#00ffcc');
+    spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 50, `Lv.${vehicleUpgrade.level} 🔥`, '#FFD700');
+    // 升级车辆属性
+    player.speed = 180 + (vehicleUpgrade.level - 1) * 30;
+    player.attackDamage = 20 + (vehicleUpgrade.level - 1) * 10;
+    player.attackRange = 120 + (vehicleUpgrade.level - 1) * 20;
+    player.maxHp = 100 + (vehicleUpgrade.level - 1) * 50;
+    player.hp = player.maxHp;
+  }
+
+  if (spot.buildType === 'healStation') {
+    newBuilding.npcAnim = 0;
+    newBuilding.healBonus = 3; // 额外每秒回血
+    newBuilding.healPulse = 0; // 动画计时
+    camp.healRate += newBuilding.healBonus;
+    spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 30, '🏥 医疗站建成!', '#00ff88');
+    spawnFloatingText(camp.x + spot.x, camp.y + spot.y - 50, `营地回血 +${newBuilding.healBonus}/s`, '#88ffaa');
+  }
+
+  camp.buildings.push(newBuilding);
+
+  // 检查是否可以扩展营地
+  checkCampExpansion();
+}
+
+// --- 升级 ---（暂不使用）
+function tryUpgrade(building) {
+  // 暂不实现
+}
+
+// --- 砍树 ---
+function chopTree(tree) {
+  tree.hp = 0; // 一碰即倒
+  // 倒地动画方向（随机左右倒）
+  tree.fallAnim = 0.01;
+  tree.fallDir = Math.random() > 0.5 ? 1 : -1;
+  // 掉落木头（数量少）
+  spawnDrop(tree.x, tree.y, 'wood', tree.woodDrop);
+  spawnFloatingText(tree.x, tree.y - 20, `+${tree.woodDrop} 🪵`, '#88cc44');
+  // 15秒后重生
+  setTimeout(() => {
+    tree.hp = 1;
+    tree.woodDrop = randInt(2, 4);
+    tree.fallAnim = 0;
+  }, 15000);
+}
+
+// --- 挖矿 ---
+function mineRock(rock) {
+  rock.hp--;
+  spawnDamageNumber(rock.x, rock.y - 10, 1, '#ffcc00');
+  if (rock.hp <= 0) {
+    spawnDrop(rock.x, rock.y, 'gold', rock.goldDrop);
+    spawnFloatingText(rock.x, rock.y - 15, `+${rock.goldDrop} 💰`, '#ffcc00');
+    setTimeout(() => {
+      rock.hp = 5;
+      rock.goldDrop = randInt(5, 15);
+    }, 30000);
+  }
+}
+
+// ============================================================
+// 更新逻辑
+// ============================================================
+function update(dt) {
+  game.time += dt;
+  game.dt = dt;
+
+  updatePlayer(dt);
+  updateCamera(dt);
+  updateEnemies(dt);
+  updateBuildings(dt);
+  updateAICamps(dt);
+  updateArrows(dt);
+  updateResources(dt);
+  updateDamageNumbers(dt);
+  updateSnow(dt);
+  updateSmoke(dt);
+
+  // 定期重生敌人
+  if (Math.floor(game.time) % 20 === 0 && Math.floor(game.time) !== Math.floor(game.time - dt)) {
+    spawnEnemies();
+  }
+}
+
+// --- 菱形围栏碰撞检测 ---
+// 菱形顶点：上(0,-s) 右(s,0) 下(0,s) 左(-s,0)
+// 门在上方(0,-s)附近
+function isInsideFence(wx, wy) {
+  // 菱形的判断：|x - cx| / s + |y - cy| / s <= 1
+  const rx = Math.abs(wx - camp.x);
+  const ry = Math.abs(wy - camp.y);
+  return (rx / camp.fenceSize + ry / camp.fenceSize) <= 1.0;
+}
+
+function isInGateArea(wx, wy) {
+  // 门在正上方 (0, -fenceSize) 附近，栏杆中间位置
+  const gateHalfWidth = 35;
+  const gateDepth = 40;
+  const gx = wx - camp.x;
+  const gy = wy - camp.y;
+  // 门在菱形的上顶点附近
+  const gateY = -camp.fenceSize;
+  return Math.abs(gx) < gateHalfWidth && gy < (gateY + gateDepth) && gy > (gateY - 20);
+}
+
+function enforceFence() {
+  const wasInside = isInsideFence(player._prevX || player.x, player._prevY || player.y);
+  const nowInside = isInsideFence(player.x, player.y);
+  const inGate = isInGateArea(player.x, player.y);
+
+  if (inGate) {
+    // 在门口区域，可自由通行
+    return;
+  }
+
+  if (wasInside && !nowInside) {
+    // 试图从内部穿越围栏 → 弹回
+    player.x = player._prevX || 0;
+    player.y = player._prevY || 0;
+  } else if (!wasInside && nowInside) {
+    // 试图从外部穿越围栏 → 弹回
+    player.x = player._prevX || player.x;
+    player.y = player._prevY || player.y;
+  }
+}
+
+function updatePlayer(dt) {
+  // 保存上一帧位置（用于围栏碰撞回退）
+  player._prevX = player.x;
+  player._prevY = player.y;
+
+  // 键盘或摇杆
+  const kbDir = getKeyboardDir();
+  let dx = 0, dy = 0;
+
+  if (joystick.active) {
+    dx = joystick.dirX;
+    dy = joystick.dirY;
+    // 转换屏幕方向到世界方向 (等轴测)
+    const wx = dx * 0.7 + dy * 0.7;
+    const wy = -dx * 0.7 + dy * 0.7;
+    const d = Math.sqrt(wx*wx + wy*wy);
+    if (d > 0.1) {
+      player.x += (wx / d) * player.speed * dt;
+      player.y += (wy / d) * player.speed * dt;
+      player.facing.x = wx / d;
+      player.facing.y = wy / d;
+      player.isMoving = true;
+    } else {
+      player.isMoving = false;
+    }
+  } else if (kbDir) {
+    const wx = kbDir.x * 0.7 + kbDir.y * 0.7;
+    const wy = -kbDir.x * 0.7 + kbDir.y * 0.7;
+    const d = Math.sqrt(wx*wx + wy*wy);
+    if (d > 0.1) {
+      player.x += (wx / d) * player.speed * dt;
+      player.y += (wy / d) * player.speed * dt;
+      player.facing.x = wx / d;
+      player.facing.y = wy / d;
+      player.isMoving = true;
+    } else {
+      player.isMoving = false;
+    }
+  } else {
+    player.isMoving = false;
+  }
+
+  // 自动攻击最近的敌人（熊或AI NPC）
+  player.attackCd -= dt;
+  if (player.attackCd <= 0) {
+    let nearest = null, nearestDist = player.attackRange;
+    // 检查熊
+    for (const e of worldObjects.enemies) {
+      if (e.state === 'dead') continue;
+      const d = dist(player.x, player.y, e.x, e.y);
+      if (d < nearestDist) {
+        nearest = { obj: e, type: 'bear' };
+        nearestDist = d;
+      }
+    }
+    // 检查AI NPC（敌方）
+    for (const ac of aiCamps) {
+      for (const npc of ac.npcs) {
+        if (npc.state === 'dead') continue;
+        const d = dist(player.x, player.y, npc.x, npc.y);
+        if (d < nearestDist) {
+          nearest = { obj: npc, type: 'aiNpc', camp: ac };
+          nearestDist = d;
+        }
+      }
+    }
+    if (nearest) {
+      if (nearest.type === 'bear') {
+        nearest.obj.hp -= player.attackDamage;
+        spawnDamageNumber(nearest.obj.x, nearest.obj.y - 15, player.attackDamage, '#ffff00');
+        spawnArrow(player.x, player.y - 20, nearest.obj.x, nearest.obj.y - 10, 0);
+        player.attackCd = player.attackCdMax;
+        if (nearest.obj.hp <= 0) {
+          nearest.obj.state = 'dead';
+          nearest.obj.deathTimer = 3;
+          spawnDrop(nearest.obj.x, nearest.obj.y, 'meat', nearest.obj.meatDrop);
+          spawnFloatingText(nearest.obj.x, nearest.obj.y - 20, '+' + nearest.obj.meatDrop + ' 🥩', '#ff6666');
+        }
+      } else if (nearest.type === 'aiNpc') {
+        nearest.obj.hp -= player.attackDamage;
+        spawnDamageNumber(nearest.obj.x, nearest.obj.y - 15, player.attackDamage, '#ffff00');
+        spawnArrow(player.x, player.y - 20, nearest.obj.x, nearest.obj.y - 10, 0);
+        player.attackCd = player.attackCdMax;
+        if (nearest.obj.hp <= 0) {
+          nearest.obj.state = 'dead';
+          nearest.obj.deathTimer = 15;
+          // AI NPC掉落携带的资源
+          if (nearest.obj.carryAmount > 0 && nearest.obj.carryType) {
+            spawnDrop(nearest.obj.x, nearest.obj.y, nearest.obj.carryType, nearest.obj.carryAmount);
+            spawnFloatingText(nearest.obj.x, nearest.obj.y - 20,
+              `+${nearest.obj.carryAmount} ${nearest.obj.carryType === 'wood' ? '🪵' : '🥩'}`, '#ff6666');
+            nearest.obj.carryAmount = 0;
+          }
+        }
+      }
+    }
+  }
+
+  // 拾取资源
+  for (const r of worldObjects.resources) {
+    if (r.collected) continue;
+    const d = dist(player.x, player.y, r.x, r.y);
+    if (d < r.magnetRange) {
+      // 磁铁吸引效果
+      const pullSpeed = 120;
+      const ddx = player.x - r.x;
+      const ddy = player.y - r.y;
+      const dd = Math.sqrt(ddx*ddx + ddy*ddy);
+      if (dd > 5) {
+        r.x += (ddx / dd) * pullSpeed * dt;
+        r.y += (ddy / dd) * pullSpeed * dt;
+      }
+      if (d < 15) {
+        r.collected = true;
+        resources[r.type] += r.amount;
+        spawnFloatingText(player.x, player.y - 30,
+          `+${r.amount} ${r.type === 'wood' ? '🪵' : r.type === 'meat' ? '🥩' : '💰'}`,
+          r.type === 'wood' ? '#88cc44' : r.type === 'meat' ? '#ff6666' : '#ffcc00'
+        );
+      }
+    }
+  }
+
+  // === 营地围栏碰撞（菱形，只有门口可以通过） ===
+  enforceFence();
+
+  // 限制世界范围
+  player.x = clamp(player.x, -800, 800);
+  player.y = clamp(player.y, -800, 800);
+
+  // === 自动砍树（碰到就倒，极快） ===
+  player.autoChopCd -= dt;
+  if (player.autoChopCd <= 0) {
+    let chopped = false;
+    for (const t of worldObjects.trees) {
+      if (t.hp <= 0) continue;
+      const d = dist(player.x, player.y, t.x, t.y);
+      if (d < player.autoChopRange) {
+        chopTree(t);
+        chopped = true;
+        player.autoChopCd = 0.15; // 碰一下就倒，极快连砍
+        break;
+      }
+    }
+    if (!chopped) player.autoChopCd = 0.05; // 没树时更快重试
+  }
+
+  // === 自动挖矿 ===
+  player.autoMineCd -= dt;
+  if (player.autoMineCd <= 0) {
+    let mined = false;
+    for (const r of worldObjects.rocks) {
+      if (r.hp <= 0) continue;
+      const d = dist(player.x, player.y, r.x, r.y);
+      if (d < player.autoMineRange) {
+        mineRock(r);
+        mined = true;
+        player.autoMineCd = player.autoMineCdMax;
+        break;
+      }
+    }
+    if (!mined) player.autoMineCd = 0.1;
+  }
+
+  // === 自动投放材料到建筑位 ===
+  player.autoBuildCd -= dt;
+  if (player.autoBuildCd <= 0) {
+    player.autoBuildCd = player.autoBuildCdMax;
+    for (const spot of camp.buildSpots) {
+      if (spot.built) continue;
+      const bx = camp.x + spot.x;
+      const by = camp.y + spot.y;
+      // 玩家需要靠近建造位
+      if (dist(player.x, player.y, bx, by) < 60) {
+        // 检查是否有可以投放的材料
+        const cost = spot.cost;
+        const dep = spot.deposited;
+        const woodNeed = (cost.wood || 0) - dep.wood;
+        const meatNeed = (cost.meat || 0) - dep.meat;
+        const goldNeed = (cost.gold || 0) - dep.gold;
+        if ((woodNeed > 0 && resources.wood > 0) || (meatNeed > 0 && resources.meat > 0) || (goldNeed > 0 && resources.gold > 0)) {
+          depositToSpot(spot);
+          break; // 每次只投一个
+        }
+      }
+    }
+  }
+
+  // === 抢夺AI营地资源 + 攻击AI营地 ===
+  for (const ac of aiCamps) {
+    if (ac.destroyed) continue;
+    const dToAICamp = dist(player.x, player.y, ac.x, ac.y);
+    if (dToAICamp < ac.fenceSize * 0.8) {
+      // 在AI营地内，自动攻击营地
+      if (!player._campAttackCd) player._campAttackCd = 0;
+      player._campAttackCd -= dt;
+      if (player._campAttackCd <= 0) {
+        player._campAttackCd = 0.8;
+        const campDmg = player.attackDamage;
+        ac.hp -= campDmg;
+        spawnDamageNumber(ac.x + rand(-20, 20), ac.y + rand(-20, 20), campDmg, '#ffff00');
+        spawnArrow(player.x, player.y - 20, ac.x + rand(-15, 15), ac.y + rand(-15, 15), 0);
+      }
+      // 在AI营地内，自动抢夺资源
+      if (!player._lootCd) player._lootCd = 0;
+      player._lootCd -= dt;
+      if (player._lootCd <= 0) {
+        player._lootCd = 1.5;
+        let looted = false;
+        if (ac.resources.gold > 0) {
+          const take = Math.min(ac.resources.gold, randInt(3, 8));
+          ac.resources.gold -= take;
+          resources.gold += take;
+          spawnFloatingText(player.x, player.y - 30, `抢夺 +${take} 💰`, '#FFD700');
+          looted = true;
+        }
+        if (ac.resources.wood > 0) {
+          const take = Math.min(ac.resources.wood, randInt(2, 5));
+          ac.resources.wood -= take;
+          resources.wood += take;
+          spawnFloatingText(player.x, player.y - 45, `抢夺 +${take} 🪵`, '#88cc44');
+          looted = true;
+        }
+        if (ac.resources.meat > 0) {
+          const take = Math.min(ac.resources.meat, randInt(2, 4));
+          ac.resources.meat -= take;
+          resources.meat += take;
+          spawnFloatingText(player.x, player.y - 60, `抢夺 +${take} 🥩`, '#ff6666');
+          looted = true;
+        }
+        if (!looted) {
+          spawnFloatingText(ac.x, ac.y - 20, '已被抢空!', '#888888');
+        }
+      }
+    }
+  }
+
+  // 货物晃动动画
+  player.cargoAnim += dt * (player.isMoving ? 4 : 1.5);
+
+  // 火炉动画
+  player.firePhase += dt * 5;
+}
+
+function updateCamera(dt) {
+  const targetX = player.x;
+  const targetY = player.y;
+  game.camera.x = lerp(game.camera.x, targetX, 3 * dt);
+  game.camera.y = lerp(game.camera.y, targetY, 3 * dt);
+}
+
+function updateEnemies(dt) {
+  for (const e of worldObjects.enemies) {
+    if (e.state === 'dead') {
+      e.deathTimer -= dt;
+      if (e.deathTimer <= 0) {
+        // 重生在熊群集中区域
+        const clusters = [
+          { x: 350, y: 150 }, { x: -350, y: -150 },
+          { x: 150, y: 350 }, { x: -150, y: -350 },
+          { x: -400, y: 200 }, { x: 400, y: -200 },
+        ];
+        const cluster = clusters[Math.floor(Math.random() * clusters.length)];
+        e.x = cluster.x + rand(-60, 60);
+        e.y = cluster.y + rand(-60, 60);
+        e.hp = e.maxHp;
+        e.state = 'wander';
+        e.deathTimer = 0;
+      }
+      continue;
+    }
+
+    e.animPhase += dt * 3;
+    e.attackCd -= dt;
+
+    const dToPlayer = dist(e.x, e.y, player.x, player.y);
+
+    if (e.state === 'wander') {
+      e.wanderCd -= dt;
+      if (e.wanderCd <= 0 || !e.wanderTarget) {
+        e.wanderTarget = {
+          x: e.x + rand(-100, 100),
+          y: e.y + rand(-100, 100),
+        };
+        e.wanderCd = rand(2, 5);
+      }
+      // 向目标移动
+      const dx = e.wanderTarget.x - e.x;
+      const dy = e.wanderTarget.y - e.y;
+      const d = Math.sqrt(dx*dx + dy*dy);
+      if (d > 5) {
+        e.x += (dx / d) * e.speed * 0.5 * dt;
+        e.y += (dy / d) * e.speed * 0.5 * dt;
+        e.facing = Math.atan2(dy, dx);
+      }
+      // 检测玩家
+      if (dToPlayer < e.aggroRange) {
+        e.state = 'chase';
+      }
+    } else if (e.state === 'chase') {
+      const dx = player.x - e.x;
+      const dy = player.y - e.y;
+      const d = Math.sqrt(dx*dx + dy*dy);
+      if (d > e.attackRange) {
+        e.x += (dx / d) * e.speed * dt;
+        e.y += (dy / d) * e.speed * dt;
+        e.facing = Math.atan2(dy, dx);
+      } else {
+        e.state = 'attack';
+      }
+      if (dToPlayer > e.aggroRange * 2) {
+        e.state = 'wander';
+      }
+    } else if (e.state === 'attack') {
+      if (dToPlayer > e.attackRange * 1.2) {
+        e.state = 'chase';
+      } else if (e.attackCd <= 0) {
+        player.hp -= e.damage;
+        spawnDamageNumber(player.x, player.y - 30, e.damage, '#ff0000');
+        e.attackCd = e.attackCdMax;
+        if (player.hp <= 0) {
+          player.hp = player.maxHp; // 自动复活
+          player.x = 0;
+          player.y = 0;
+          spawnFloatingText(0, -20, '已复活!', '#00ffaa');
+        }
+      }
+    }
+  }
+}
+
+function updateBuildings(dt) {
+  for (const b of camp.buildings) {
+    // 弓箭塔自动攻击（有NPC弓箭手）— 包括普通和重型
+    if ((b.type === 'archerTower' || b.type === 'archerTower2') && b.attackRange) {
+      b.attackCd -= dt;
+      b.npcAnim = (b.npcAnim || 0) + dt * 2;
+      if (b.attackCd <= 0) {
+        const bx = camp.x + b.x;
+        const by = camp.y + b.y;
+        let nearest = null, nearestDist = b.attackRange;
+        // 攻击熊
+        for (const e of worldObjects.enemies) {
+          if (e.state === 'dead') continue;
+          const d = dist(bx, by, e.x, e.y);
+          if (d < nearestDist) {
+            nearest = { obj: e, type: 'bear' };
+            nearestDist = d;
+          }
+        }
+        // 也攻击AI NPC入侵者
+        for (const ac of aiCamps) {
+          for (const npc of ac.npcs) {
+            if (npc.state === 'dead') continue;
+            const d = dist(bx, by, npc.x, npc.y);
+            if (d < nearestDist) {
+              nearest = { obj: npc, type: 'aiNpc' };
+              nearestDist = d;
+            }
+          }
+        }
+        if (nearest) {
+          if (nearest.type === 'bear') {
+            nearest.obj.hp -= b.attackDamage;
+            spawnDamageNumber(nearest.obj.x, nearest.obj.y - 15, b.attackDamage, '#44aaff');
+            spawnTowerArrow(bx, by - 30, nearest.obj.x, nearest.obj.y - 10, b.type === 'archerTower2');
+            b.attackCd = b.attackCdMax;
+            // 击中闪光
+            spawnHitFlash(nearest.obj.x, nearest.obj.y - 10);
+            if (nearest.obj.hp <= 0) {
+              nearest.obj.state = 'dead';
+              nearest.obj.deathTimer = 3;
+              spawnDrop(nearest.obj.x, nearest.obj.y, 'meat', nearest.obj.meatDrop);
+            }
+          } else if (nearest.type === 'aiNpc') {
+            nearest.obj.hp -= b.attackDamage;
+            spawnDamageNumber(nearest.obj.x, nearest.obj.y - 15, b.attackDamage, '#44aaff');
+            spawnTowerArrow(bx, by - 30, nearest.obj.x, nearest.obj.y - 10, b.type === 'archerTower2');
+            b.attackCd = b.attackCdMax;
+            // 击中闪光
+            spawnHitFlash(nearest.obj.x, nearest.obj.y - 10);
+            if (nearest.obj.hp <= 0) {
+              nearest.obj.state = 'dead';
+              nearest.obj.deathTimer = 15;
+              spawnFloatingText(nearest.obj.x, nearest.obj.y - 20, '击退入侵者!', '#44aaff');
+            }
+          }
+        }
+      }
+    }
+
+    // 金矿站自动产出（有NPC矿工）— 包括普通和高级
+    if (b.type === 'goldMineStation' || b.type === 'goldMineStation2') {
+      b.npcAnim = (b.npcAnim || 0) + dt * 3;
+      b.npcPhase = (b.npcPhase || 0) + dt;
+      b.mineCd -= dt;
+      if (b.mineCd <= 0) {
+        const amount = Math.floor(b.mineRate);
+        resources.gold += amount;
+        spawnFloatingText(camp.x + b.x, camp.y + b.y - 15, `+${amount} 💰`, '#ffcc00');
+        b.mineCd = b.mineCdMax;
+      }
+    }
+  }
+}
+
+function updateArrows(dt) {
+  for (let i = worldObjects.arrows.length - 1; i >= 0; i--) {
+    const a = worldObjects.arrows[i];
+    a.trail.push({ x: a.x, y: a.y });
+    if (a.trail.length > 5) a.trail.shift();
+    a.x += a.vx * dt;
+    a.y += a.vy * dt;
+    a.lifetime -= dt;
+    if (a.lifetime <= 0) {
+      worldObjects.arrows.splice(i, 1);
+    }
+  }
+}
+
+function updateResources(dt) {
+  for (let i = worldObjects.resources.length - 1; i >= 0; i--) {
+    const r = worldObjects.resources[i];
+    r.lifetime -= dt;
+    r.bobPhase += dt * 3;
+    if (r.collected || r.lifetime <= 0) {
+      worldObjects.resources.splice(i, 1);
+    }
+  }
+}
+
+function updateDamageNumbers(dt) {
+  for (let i = worldObjects.damageNumbers.length - 1; i >= 0; i--) {
+    const d = worldObjects.damageNumbers[i];
+    d.age += dt;
+    d.y += d.vy * dt;
+    if (d.age >= d.lifetime) {
+      worldObjects.damageNumbers.splice(i, 1);
+    }
+  }
+  for (let i = worldObjects.floatingTexts.length - 1; i >= 0; i--) {
+    const f = worldObjects.floatingTexts[i];
+    f.age += dt;
+    f.y += f.vy * dt;
+    if (f.age >= f.lifetime) {
+      worldObjects.floatingTexts.splice(i, 1);
+    }
+  }
+}
+
+function updateSmoke(dt) {
+  // 烟囱烟雾
+  if (rand(0,1) < 0.3) {
+    player.smokeParticles.push({
+      x: player.x + rand(-3, 3),
+      y: player.y - 25,
+      size: rand(4, 8),
+      opacity: rand(0.4, 0.7),
+      life: rand(1.5, 3),
+      age: 0,
+      vx: rand(-8, 8),
+      vy: -20,
+    });
+  }
+  for (let i = player.smokeParticles.length - 1; i >= 0; i--) {
+    const s = player.smokeParticles[i];
+    s.age += dt;
+    s.x += s.vx * dt;
+    s.y += s.vy * dt;
+    s.size += dt * 5;
+    s.opacity -= dt * 0.25;
+    if (s.age >= s.life || s.opacity <= 0) {
+      player.smokeParticles.splice(i, 1);
+    }
+  }
+}
+
+// ============================================================
+// AI 营地更新
+// ============================================================
+function updateAICamps(dt) {
+  for (const ac of aiCamps) {
+    if (ac.destroyed) continue; // 营地已被彻底摧毁
+
+    // 如果血量为0，营地被打爆！
+    if (ac.hp <= 0 && !ac.destroyed) {
+      ac.destroyed = true;
+      // 掉落大量资源！（营地更强，奖励更多）
+      const goldDrop = randInt(80, 150);
+      const woodDrop = randInt(60, 120);
+      const meatDrop = randInt(40, 80);
+      spawnDrop(ac.x, ac.y, 'gold', goldDrop);
+      spawnDrop(ac.x + rand(-20, 20), ac.y + rand(-20, 20), 'wood', woodDrop);
+      spawnDrop(ac.x + rand(-20, 20), ac.y + rand(-20, 20), 'meat', meatDrop);
+      spawnFloatingText(ac.x, ac.y - 40, `💥 ${ac.name} 被摧毁!`, '#ff4444');
+      spawnFloatingText(ac.x, ac.y - 60, `🎉 +${goldDrop}💰 +${woodDrop}🪵 +${meatDrop}🥩`, '#FFD700');
+      // 杀死所有NPC
+      for (const npc of ac.npcs) {
+        npc.state = 'dead';
+        npc.deathTimer = 999;
+      }
+      continue;
+    }
+
+    // 更新进攻倒计时
+    ac.raidCd -= dt;
+
+    // === AI营地防御箭塔 - 玩家靠近时自动射击 ===
+    if (ac.hasArcher) {
+      if (!ac.archerCd) ac.archerCd = 0;
+      ac.archerCd -= dt;
+      const dToPlayer = dist(player.x, player.y, ac.x, ac.y);
+      if (dToPlayer < 200 && ac.archerCd <= 0) {
+        ac.archerCd = 1.0; // 每秒射一次
+        const archerDmg = 12;
+        player.hp -= archerDmg;
+        spawnDamageNumber(player.x + rand(-10, 10), player.y - 30, archerDmg, ac.color);
+        spawnTowerArrow(ac.x, ac.y - 30, player.x, player.y - 10, false);
+        spawnHitFlash(player.x, player.y - 10);
+        if (player.hp <= 0) {
+          player.hp = player.maxHp;
+          player.x = 0;
+          player.y = 0;
+          spawnFloatingText(0, -20, '已复活!', '#00ffaa');
+        }
+      }
+    }
+
+    if (ac.raidCd <= 0 && !ac.raiding) {
+      // 发起进攻！派活着的NPC去进攻玩家
+      ac.raiding = true;
+      for (const npc of ac.npcs) {
+        if (npc.state !== 'dead') {
+          npc.state = 'raid';
+          npc.target = { x: camp.x, y: camp.y };
+          npc.carryType = null;
+          npc.carryAmount = 0;
+        }
+      }
+    }
+
+    // 更新每个NPC
+    for (const npc of ac.npcs) {
+      updateAINPC(npc, ac, dt);
+    }
+
+    // AI 资源被动增长（模拟AI在采集）
+    if (Math.random() < 0.02 * dt) {
+      ac.resources.wood += randInt(1, 3);
+    }
+    if (Math.random() < 0.01 * dt) {
+      ac.resources.gold += randInt(1, 2);
+    }
+
+    // 检查是否所有raid NPC都死了或回家了
+    if (ac.raiding) {
+      const raidingNpcs = ac.npcs.filter(n => n.state === 'raid');
+      if (raidingNpcs.length === 0) {
+        ac.raiding = false;
+        ac.raidCd = ac.raidCdMax + rand(-10, 10);
+      }
+    }
+  }
+}
+
+function updateAINPC(npc, ac, dt) {
+  if (npc.state === 'dead') {
+    npc.deathTimer -= dt;
+    if (npc.deathTimer <= 0) {
+      // 在AI营地重生
+      npc.x = ac.x + rand(-30, 30);
+      npc.y = ac.y + rand(-30, 30);
+      npc.hp = npc.maxHp;
+      npc.state = 'idle';
+      npc.carryType = null;
+      npc.carryAmount = 0;
+    }
+    return;
+  }
+
+  npc.animPhase += dt * 3;
+  npc.attackCd -= dt;
+
+  // 检查被玩家攻击（玩家自动攻击范围内的NPC）
+  // （在updatePlayer中已处理）
+
+  switch (npc.state) {
+    case 'idle': {
+      npc.taskCd -= dt;
+      if (npc.taskCd <= 0) {
+        // 选择任务
+        const roll = Math.random();
+        if (roll < 0.5) {
+          // 去砍树
+          npc.state = 'gatherWood';
+          // 找最近的树
+          let nearestTree = null, nearestDist = 500;
+          for (const t of worldObjects.trees) {
+            if (t.hp <= 0) continue;
+            const d = dist(npc.x, npc.y, t.x, t.y);
+            if (d < nearestDist) {
+              nearestTree = t;
+              nearestDist = d;
+            }
+          }
+          npc.target = nearestTree;
+        } else {
+          // 去打熊
+          npc.state = 'huntBear';
+          let nearestBear = null, nearestDist = 600;
+          for (const e of worldObjects.enemies) {
+            if (e.state === 'dead' || e.type !== 'bear') continue;
+            const d = dist(npc.x, npc.y, e.x, e.y);
+            if (d < nearestDist) {
+              nearestBear = e;
+              nearestDist = d;
+            }
+          }
+          npc.target = nearestBear;
+        }
+        npc.taskCd = rand(8, 15);
+      }
+      // 在营地附近闲逛
+      const dHome = dist(npc.x, npc.y, ac.x, ac.y);
+      if (dHome > 60) {
+        const dx = ac.x - npc.x;
+        const dy = ac.y - npc.y;
+        const d = Math.sqrt(dx*dx + dy*dy);
+        npc.x += (dx/d) * npc.speed * 0.3 * dt;
+        npc.y += (dy/d) * npc.speed * 0.3 * dt;
+      }
+      break;
+    }
+
+    case 'gatherWood': {
+      if (!npc.target || npc.target.hp <= 0) {
+        // 树已经不在了，回家
+        if (npc.carryAmount > 0) {
+          npc.state = 'returnHome';
+        } else {
+          npc.state = 'idle';
+          npc.taskCd = rand(2, 5);
+        }
+        break;
+      }
+      const dTree = dist(npc.x, npc.y, npc.target.x, npc.target.y);
+      if (dTree > 40) {
+        // 走向树
+        const dx = npc.target.x - npc.x;
+        const dy = npc.target.y - npc.y;
+        const d = Math.sqrt(dx*dx + dy*dy);
+        npc.x += (dx/d) * npc.speed * dt;
+        npc.y += (dy/d) * npc.speed * dt;
+        npc.facing = Math.atan2(dy, dx);
+      } else {
+        // 砍树
+        if (npc.target.hp > 0) {
+          npc.target.hp = 0;
+          npc.target.fallAnim = 0.01;
+          npc.target.fallDir = Math.random() > 0.5 ? 1 : -1;
+          npc.carryType = 'wood';
+          npc.carryAmount += npc.target.woodDrop;
+          // 树重生
+          const tree = npc.target;
+          setTimeout(() => {
+            tree.hp = 1;
+            tree.woodDrop = randInt(2, 4);
+            tree.fallAnim = 0;
+          }, 15000);
+        }
+        npc.state = 'returnHome';
+      }
+      break;
+    }
+
+    case 'huntBear': {
+      if (!npc.target || npc.target.state === 'dead') {
+        if (npc.carryAmount > 0) {
+          npc.state = 'returnHome';
+        } else {
+          npc.state = 'idle';
+          npc.taskCd = rand(2, 5);
+        }
+        break;
+      }
+      const dBear = dist(npc.x, npc.y, npc.target.x, npc.target.y);
+      if (dBear > 35) {
+        const dx = npc.target.x - npc.x;
+        const dy = npc.target.y - npc.y;
+        const d = Math.sqrt(dx*dx + dy*dy);
+        npc.x += (dx/d) * npc.speed * dt;
+        npc.y += (dy/d) * npc.speed * dt;
+        npc.facing = Math.atan2(dy, dx);
+      } else if (npc.attackCd <= 0) {
+        // 攻击熊
+        npc.target.hp -= npc.damage;
+        spawnDamageNumber(npc.target.x, npc.target.y - 15, npc.damage, npc.color);
+        npc.attackCd = npc.attackCdMax;
+        if (npc.target.hp <= 0) {
+          npc.target.state = 'dead';
+          npc.target.deathTimer = 3;
+          npc.carryType = 'meat';
+          npc.carryAmount += npc.target.meatDrop;
+          npc.state = 'returnHome';
+        }
+      }
+      // 熊可能反击NPC
+      if (npc.target && npc.target.state !== 'dead' && dBear < 40) {
+        npc.target.state = 'chase'; // 熊会追NPC...但NPC比较弱可能死
+      }
+      break;
+    }
+
+    case 'returnHome': {
+      const dHome = dist(npc.x, npc.y, ac.x, ac.y);
+      if (dHome > 50) {
+        const dx = ac.x - npc.x;
+        const dy = ac.y - npc.y;
+        const d = Math.sqrt(dx*dx + dy*dy);
+        npc.x += (dx/d) * npc.speed * dt;
+        npc.y += (dy/d) * npc.speed * dt;
+        npc.facing = Math.atan2(dy, dx);
+      } else {
+        // 到家了，存入资源
+        if (npc.carryType && npc.carryAmount > 0) {
+          ac.resources[npc.carryType] = (ac.resources[npc.carryType] || 0) + npc.carryAmount;
+          spawnFloatingText(ac.x, ac.y - 20,
+            `+${npc.carryAmount} ${npc.carryType === 'wood' ? '🪵' : '🥩'}`,
+            npc.color);
+        }
+        npc.carryType = null;
+        npc.carryAmount = 0;
+        npc.state = 'idle';
+        npc.taskCd = rand(3, 6);
+      }
+      break;
+    }
+
+    case 'raid': {
+      // 进攻玩家营地！
+      const dPlayer = dist(npc.x, npc.y, player.x, player.y);
+      const dPlayerCamp = dist(npc.x, npc.y, camp.x, camp.y);
+
+      // 围栏碰撞检测 - 敌人不能直接穿过围栏
+      const npcInsideFence = isInsideFence(npc.x, npc.y);
+      const npcInGate = isInGateArea(npc.x, npc.y);
+
+      // 先走向营地门口（围栏上方缺口处）
+      const gateX = camp.x;
+      const gateY = camp.y - camp.fenceSize; // 门口在上方
+      const dToGate = dist(npc.x, npc.y, gateX, gateY);
+
+      if (!npcInsideFence && dPlayerCamp > 60) {
+        // 还没进入围栏，先走向门口
+        let targetX, targetY;
+        if (dToGate > 50) {
+          // 还远，先去门口
+          targetX = gateX;
+          targetY = gateY - 15; // 门口前方一点
+        } else {
+          // 已经在门口了，可以向内走
+          targetX = camp.x;
+          targetY = camp.y;
+        }
+        const dx = targetX - npc.x;
+        const dy = targetY - npc.y;
+        const d = Math.sqrt(dx*dx + dy*dy);
+        const newX = npc.x + (dx/d) * npc.speed * 0.9 * dt;
+        const newY = npc.y + (dy/d) * npc.speed * 0.9 * dt;
+        // 检查新位置是否穿过围栏
+        const newInside = isInsideFence(newX, newY);
+        const newInGate = isInGateArea(newX, newY);
+        if (!newInside || newInGate) {
+          // 没有穿过围栏，或者在门口区域，可以移动
+          npc.x = newX;
+          npc.y = newY;
+        } else {
+          // 试图穿过围栏！推向门口方向
+          const gDx = gateX - npc.x;
+          const gDy = (gateY - 15) - npc.y;
+          const gD = Math.sqrt(gDx*gDx + gDy*gDy);
+          if (gD > 1) {
+            npc.x += (gDx/gD) * npc.speed * 0.7 * dt;
+            npc.y += (gDy/gD) * npc.speed * 0.7 * dt;
+          }
+        }
+        npc.facing = Math.atan2(targetY - npc.y, targetX - npc.x);
+      } else if (npcInsideFence || dPlayerCamp <= 60) {
+        // 已经在围栏内部或者够近了，向营地中心移动
+        if (dPlayerCamp > 30) {
+          const dx = camp.x - npc.x;
+          const dy = camp.y - npc.y;
+          const d = Math.sqrt(dx*dx + dy*dy);
+          npc.x += (dx/d) * npc.speed * 0.8 * dt;
+          npc.y += (dy/d) * npc.speed * 0.8 * dt;
+          npc.facing = Math.atan2(dy, dx);
+        }
+      }
+
+      // 到达营地范围后攻击围栏/营地
+      if (dPlayerCamp < 120 && npc.attackCd <= 0) {
+        // 如果在围栏外面，攻击围栏（慢慢破坏）
+        if (!npcInsideFence && !npcInGate) {
+          camp.hp -= npc.damage * 0.3;
+          spawnDamageNumber(npc.x + rand(-10, 10), npc.y + rand(-10, 10), Math.floor(npc.damage * 0.3), npc.color);
+          npc.attackCd = npc.attackCdMax;
+        } else {
+          // 已经进入围栏，攻击营地核心
+          camp.hp -= npc.damage * 0.5;
+          spawnDamageNumber(camp.x + rand(-30, 30), camp.y + rand(-30, 30), Math.floor(npc.damage * 0.5), npc.color);
+          npc.attackCd = npc.attackCdMax;
+        }
+        if (camp.hp <= 0) {
+          camp.hp = 0;
+          spawnFloatingText(camp.x, camp.y - 40, '💥 营地遭重创!', '#ff0000');
+          const lostWood = Math.min(resources.wood, randInt(10, 25));
+          const lostMeat = Math.min(resources.meat, randInt(5, 15));
+          resources.wood -= lostWood;
+          resources.meat -= lostMeat;
+          if (lostWood > 0 || lostMeat > 0) {
+            spawnFloatingText(camp.x, camp.y - 60, `损失 ${lostWood}🪵 ${lostMeat}🥩`, '#ff6666');
+          }
+          camp.hp = camp.maxHp * 0.3; // 不至于归零，留30%
+        }
+      }
+
+      // 到达后也攻击玩家
+      if (dPlayer < 60 && npc.attackCd <= 0) {
+        player.hp -= npc.damage;
+        spawnDamageNumber(player.x, player.y - 30, npc.damage, npc.color);
+        npc.attackCd = npc.attackCdMax;
+        if (player.hp <= 0) {
+          player.hp = player.maxHp;
+          player.x = 0;
+          player.y = 0;
+          spawnFloatingText(0, -20, '已复活!', '#00ffaa');
+        }
+      }
+
+      // 如果血量低，撤退
+      if (npc.hp < npc.maxHp * 0.3) {
+        npc.state = 'returnHome';
+      }
+      break;
+    }
+  }
+
+  // 被熊攻击时受伤（熊会攻击范围内的NPC）
+  for (const e of worldObjects.enemies) {
+    if (e.state === 'dead' || e.type !== 'bear') continue;
+    const dToBear = dist(npc.x, npc.y, e.x, e.y);
+    if (dToBear < e.attackRange && e.attackCd <= 0 && e.state === 'chase') {
+      // 检查熊是否在追这个NPC
+      if (dToBear < 45) {
+        npc.hp -= e.damage;
+        spawnDamageNumber(npc.x, npc.y - 15, e.damage, '#ff0000');
+        e.attackCd = e.attackCdMax;
+        if (npc.hp <= 0) {
+          npc.state = 'dead';
+          npc.deathTimer = 15; // 15秒后重生
+        }
+      }
+    }
+  }
+}
+
+// ============================================================
+// 绘制
+// ============================================================
+function draw() {
+  // 背景 - 雪地
+  const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
+  gradient.addColorStop(0, '#c8d5e0');
+  gradient.addColorStop(1, '#dde6ed');
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  // 地面纹理
+  drawGround();
+
+  // 排序绘制所有物体（Y轴排序实现深度）
+  const drawList = [];
+
+  // 围栏
+  drawList.push({ y: camp.y - camp.fenceSize, type: 'fence', data: null });
+
+  // 树木（包括倒地动画中的）
+  worldObjects.trees.forEach(t => {
+    if (t.hp > 0 || (t.fallAnim > 0 && t.fallAnim < 1)) drawList.push({ y: t.y, type: 'tree', data: t });
+  });
+
+  // 石头
+  worldObjects.rocks.forEach(r => {
+    if (r.hp > 0) drawList.push({ y: r.y, type: 'rock', data: r });
+  });
+
+  // 建筑
+  camp.buildings.forEach(b => {
+    drawList.push({ y: camp.y + b.y, type: 'building', data: b });
+  });
+
+  // 建造位
+  camp.buildSpots.forEach(s => {
+    if (!s.built) drawList.push({ y: camp.y + s.y, type: 'buildSpot', data: s });
+  });
+
+  // 掉落物
+  worldObjects.resources.forEach(r => {
+    drawList.push({ y: r.y, type: 'resource', data: r });
+  });
+
+  // 敌人
+  worldObjects.enemies.forEach(e => {
+    drawList.push({ y: e.y, type: 'enemy', data: e });
+  });
+
+  // AI 营地
+  aiCamps.forEach(ac => {
+    drawList.push({ y: ac.y - ac.fenceSize, type: 'aiCamp', data: ac });
+    // AI NPC（活着或有死亡动画）
+    if (!ac.destroyed) {
+      ac.npcs.forEach(npc => {
+        if (npc.state !== 'dead' || npc.deathTimer > 0) {
+          drawList.push({ y: npc.y, type: 'aiNpc', data: npc });
+        }
+      });
+    }
+  });
+
+  // 玩家
+  drawList.push({ y: player.y, type: 'player', data: player });
+
+  // Y排序
+  drawList.sort((a, b) => a.y - b.y);
+
+  // 绘制所有
+  drawList.forEach(item => {
+    switch (item.type) {
+      case 'fence': drawFence(); break;
+      case 'tree': drawTree(item.data); break;
+      case 'rock': drawRock(item.data); break;
+      case 'building': drawBuilding(item.data); break;
+      case 'buildSpot': drawBuildSpot(item.data); break;
+      case 'resource': drawResource(item.data); break;
+      case 'enemy': drawEnemy(item.data); break;
+      case 'aiCamp': drawAICamp(item.data); break;
+      case 'aiNpc': drawAINPC(item.data); break;
+      case 'player': drawPlayer(); break;
+    }
+  });
+
+  // 箭矢
+  drawArrows();
+
+  // 伤害数字
+  drawDamageNumbers();
+  drawFloatingTexts();
+
+  // 雪花
+  drawSnow();
+
+  // UI
+  drawUI();
+  drawJoystick();
+}
+
+function drawGround() {
+  // 绘制营地内的棕色地面
+  const corners = [
+    worldToScreen(camp.x, camp.y - camp.fenceSize),
+    worldToScreen(camp.x + camp.fenceSize, camp.y),
+    worldToScreen(camp.x, camp.y + camp.fenceSize),
+    worldToScreen(camp.x - camp.fenceSize, camp.y),
+  ];
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  corners.forEach((c, i) => {
+    if (i > 0) ctx.lineTo(c.x, c.y);
+  });
+  ctx.closePath();
+  ctx.fillStyle = '#b8956a';
+  ctx.fill();
+  ctx.fillStyle = 'rgba(160, 120, 80, 0.3)';
+  ctx.fill();
+}
+
+function drawFence() {
+  // 木栅栏围栏 (菱形) - 门在上方栏杆中间
+  const size = camp.fenceSize;
+  const z = game.camera.zoom;
+  
+  // 菱形顶点：上(0,-s) 右(s,0) 下(0,s) 左(-s,0)
+  // 门在上方(0,-s)附近
+  const gateHalfWidth = 30; // 门的半宽（世界坐标）
+  
+  const segments = [];
+  const pointsPerSide = 12;
+  
+  // === 第1段：左顶点(-s,0) → 上方门左侧 ===
+  for (let i = 0; i <= pointsPerSide; i++) {
+    const t = i / pointsPerSide;
+    segments.push({ 
+      x: camp.x + lerp(-size, 0, t), 
+      y: camp.y + lerp(0, -size, t),
+      edge: true,
+      nearGate: t > 0.85
+    });
+  }
+  
+  // 门的左侧柱子标记（上方门左边）
+  segments.push({ x: camp.x - gateHalfWidth * 0.65, y: camp.y - size + gateHalfWidth * 0.35, gatePost: 'left' });
+  
+  // === 门的缺口（不画栅栏） ===
+  
+  // 门的右侧柱子标记（上方门右边）
+  segments.push({ x: camp.x + gateHalfWidth * 0.65, y: camp.y - size + gateHalfWidth * 0.35, gatePost: 'right' });
+  
+  // === 第2段：上方门右侧 → 右顶点(s,0) ===
+  for (let i = 0; i <= pointsPerSide; i++) {
+    const t = i / pointsPerSide;
+    segments.push({ 
+      x: camp.x + lerp(0, size, t), 
+      y: camp.y + lerp(-size, 0, t),
+      edge: true,
+      nearGate: t < 0.15
+    });
+  }
+  
+  // === 第3段：右顶点(s,0) → 下顶点(0,s) ===
+  for (let i = 1; i <= pointsPerSide; i++) {
+    const t = i / pointsPerSide;
+    segments.push({ 
+      x: camp.x + lerp(size, 0, t), 
+      y: camp.y + lerp(0, size, t),
+      edge: true
+    });
+  }
+  
+  // === 第4段：下顶点(0,s) → 左顶点(-s,0) ===
+  for (let i = 1; i <= pointsPerSide; i++) {
+    const t = i / pointsPerSide;
+    segments.push({ 
+      x: camp.x + lerp(0, -size, t), 
+      y: camp.y + lerp(size, 0, t),
+      edge: true
+    });
+  }
+  
+  // 绘制栅栏柱子
+  const postSpacing = 2;
+  for (let i = 0; i < segments.length; i += postSpacing) {
+    const seg = segments[i];
+    if (seg.gatePost) continue;
+    const p = worldToScreen(seg.x, seg.y);
+    const postHeight = 18 * z;
+    const postWidth = 5 * z;
+    
+    // 柱体
+    ctx.fillStyle = '#7a5e3d';
+    ctx.fillRect(p.x - postWidth/2, p.y - postHeight, postWidth, postHeight);
+    ctx.fillStyle = '#5a3e1d';
+    ctx.fillRect(p.x + postWidth/2 - 1.5*z, p.y - postHeight, 1.5*z, postHeight);
+    // 尖顶
+    ctx.fillStyle = '#8B7355';
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - postHeight - 4*z);
+    ctx.lineTo(p.x - postWidth/2 - 1*z, p.y - postHeight);
+    ctx.lineTo(p.x + postWidth/2 + 1*z, p.y - postHeight);
+    ctx.closePath();
+    ctx.fill();
+    // 雪帽
+    ctx.fillStyle = '#f0f0f0';
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y - postHeight - 2*z, postWidth * 0.7, postWidth * 0.35, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  
+  // 绘制横木（连接柱子之间）
+  ctx.strokeStyle = '#6a4a2a';
+  ctx.lineWidth = 2.5 * z;
+  let started = false;
+  ctx.beginPath();
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.gatePost) {
+      if (started) ctx.stroke();
+      started = false;
+      continue;
+    }
+    const p = worldToScreen(seg.x, seg.y);
+    if (!started) { ctx.beginPath(); ctx.moveTo(p.x, p.y - 12*z); started = true; }
+    else ctx.lineTo(p.x, p.y - 12*z);
+  }
+  if (started) ctx.stroke();
+  
+  // 下横木
+  ctx.strokeStyle = '#5a3a1a';
+  ctx.lineWidth = 2 * z;
+  started = false;
+  ctx.beginPath();
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (seg.gatePost) {
+      if (started) ctx.stroke();
+      started = false;
+      continue;
+    }
+    const p = worldToScreen(seg.x, seg.y);
+    if (!started) { ctx.beginPath(); ctx.moveTo(p.x, p.y - 6*z); started = true; }
+    else ctx.lineTo(p.x, p.y - 6*z);
+  }
+  if (started) ctx.stroke();
+  
+  // === 绘制大门（上方，更大更明显） ===
+  const gatePosts = segments.filter(s => s.gatePost);
+  if (gatePosts.length >= 2) {
+    const rightPost = gatePosts.find(g => g.gatePost === 'right');
+    const leftPost = gatePosts.find(g => g.gatePost === 'left');
+    
+    // 门柱（高大粗壮）
+    for (const gp of [rightPost, leftPost]) {
+      const gpp = worldToScreen(gp.x, gp.y);
+      const postH = 30 * z;
+      const postW = 8 * z;
+      
+      // 门柱石基座
+      ctx.fillStyle = '#8a7a6a';
+      ctx.fillRect(gpp.x - postW*0.7, gpp.y - 4*z, postW*1.4, 4*z);
+      
+      // 门柱主体（深木色）
+      ctx.fillStyle = '#5a3018';
+      ctx.fillRect(gpp.x - postW/2, gpp.y - postH, postW, postH);
+      // 侧面阴影
+      ctx.fillStyle = '#3a1808';
+      ctx.fillRect(gpp.x + postW/2 - 2.5*z, gpp.y - postH, 2.5*z, postH);
+      // 木纹装饰
+      ctx.strokeStyle = 'rgba(100,70,30,0.4)';
+      ctx.lineWidth = 0.8*z;
+      for (let j = 0; j < 3; j++) {
+        const ringY = gpp.y - postH * (0.25 + j * 0.25);
+        ctx.beginPath();
+        ctx.moveTo(gpp.x - postW/2, ringY);
+        ctx.lineTo(gpp.x + postW/2, ringY);
+        ctx.stroke();
+      }
+      // 门柱金色圆顶
+      ctx.fillStyle = '#FFD700';
+      ctx.beginPath();
+      ctx.arc(gpp.x, gpp.y - postH, postW * 0.7, 0, Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle = '#FFA500';
+      ctx.beginPath();
+      ctx.arc(gpp.x, gpp.y - postH, postW * 0.4, 0, Math.PI*2);
+      ctx.fill();
+      // 金球高光
+      ctx.fillStyle = 'rgba(255,255,200,0.5)';
+      ctx.beginPath();
+      ctx.arc(gpp.x - 1.5*z, gpp.y - postH - 1.5*z, postW * 0.2, 0, Math.PI*2);
+      ctx.fill();
+    }
+    
+    // 门头拱门横梁（更大更显眼）
+    const rp = worldToScreen(rightPost.x, rightPost.y);
+    const lp = worldToScreen(leftPost.x, leftPost.y);
+    const gateTopY = Math.min(rp.y, lp.y) - 30*z;
+    const gateMidX = (lp.x + rp.x) / 2;
+    
+    // 拱门主体（深棕色木质）
+    ctx.fillStyle = '#6a4020';
+    ctx.beginPath();
+    ctx.moveTo(lp.x, lp.y - 30*z);
+    ctx.lineTo(lp.x, gateTopY - 6*z);
+    ctx.quadraticCurveTo(gateMidX, gateTopY - 18*z, rp.x, gateTopY - 6*z);
+    ctx.lineTo(rp.x, rp.y - 30*z);
+    ctx.lineTo(rp.x, gateTopY + 2*z);
+    ctx.quadraticCurveTo(gateMidX, gateTopY - 8*z, lp.x, gateTopY + 2*z);
+    ctx.closePath();
+    ctx.fill();
+    
+    // 拱门内侧深色
+    ctx.fillStyle = '#4a2810';
+    ctx.beginPath();
+    ctx.moveTo(lp.x + 3*z, lp.y - 30*z);
+    ctx.quadraticCurveTo(gateMidX, gateTopY - 6*z, rp.x - 3*z, rp.y - 30*z);
+    ctx.lineTo(rp.x - 3*z, gateTopY + 4*z);
+    ctx.quadraticCurveTo(gateMidX, gateTopY - 2*z, lp.x + 3*z, gateTopY + 4*z);
+    ctx.closePath();
+    ctx.fill();
+    
+    // 拱门顶部装饰横条
+    ctx.fillStyle = '#8B6914';
+    ctx.beginPath();
+    ctx.moveTo(lp.x - 4*z, gateTopY - 4*z);
+    ctx.quadraticCurveTo(gateMidX, gateTopY - 20*z, rp.x + 4*z, gateTopY - 4*z);
+    ctx.quadraticCurveTo(gateMidX, gateTopY - 16*z, lp.x - 4*z, gateTopY - 4*z);
+    ctx.closePath();
+    ctx.fill();
+    
+    // === 门头标志牌（大木匾） ===
+    const signW = 55*z;
+    const signH = 18*z;
+    const signY = gateTopY - 14*z;
+    // 木匾背景
+    ctx.fillStyle = '#7a5030';
+    roundRect(ctx, gateMidX - signW/2, signY - signH/2, signW, signH, 4*z);
+    ctx.fill();
+    // 木匾边框
+    ctx.strokeStyle = '#FFD700';
+    ctx.lineWidth = 2*z;
+    roundRect(ctx, gateMidX - signW/2, signY - signH/2, signW, signH, 4*z);
+    ctx.stroke();
+    // 内边框
+    ctx.strokeStyle = '#CC8800';
+    ctx.lineWidth = 1*z;
+    roundRect(ctx, gateMidX - signW/2 + 3*z, signY - signH/2 + 2*z, signW - 6*z, signH - 4*z, 2*z);
+    ctx.stroke();
+    
+    // 门头文字（金色大字）
+    ctx.fillStyle = '#FFD700';
+    ctx.font = `bold ${12*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.strokeStyle = '#4a2810';
+    ctx.lineWidth = 2.5*z;
+    ctx.strokeText('⚔ 营 地 ⚔', gateMidX, signY + 4*z);
+    ctx.fillText('⚔ 营 地 ⚔', gateMidX, signY + 4*z);
+    
+    // === 门口火把（两侧） ===
+    for (const gp of [leftPost, rightPost]) {
+      const gpp = worldToScreen(gp.x, gp.y);
+      const torchX = gpp.x + (gp.gatePost === 'left' ? -6*z : 6*z);
+      const torchY = gpp.y - 22*z;
+      
+      // 火把杆
+      ctx.fillStyle = '#6a4a2a';
+      ctx.fillRect(torchX - 1.5*z, torchY, 3*z, 12*z);
+      // 火把碗
+      ctx.fillStyle = '#8a6a3a';
+      ctx.beginPath();
+      ctx.moveTo(torchX - 4*z, torchY + 2*z);
+      ctx.lineTo(torchX + 4*z, torchY + 2*z);
+      ctx.lineTo(torchX + 2.5*z, torchY - 2*z);
+      ctx.lineTo(torchX - 2.5*z, torchY - 2*z);
+      ctx.closePath();
+      ctx.fill();
+      // 火焰（动态）
+      const flicker = Math.sin(game.time * 6 + (gp.gatePost === 'left' ? 0 : 1.5)) * 2;
+      // 外焰（橙色）
+      ctx.fillStyle = 'rgba(255,150,30,0.9)';
+      ctx.beginPath();
+      ctx.ellipse(torchX, torchY - 4*z, 4*z + flicker*0.5, 6*z + flicker, 0, 0, Math.PI*2);
+      ctx.fill();
+      // 内焰（黄色）
+      ctx.fillStyle = 'rgba(255,230,80,0.9)';
+      ctx.beginPath();
+      ctx.ellipse(torchX, torchY - 3*z, 2.5*z, 4*z + flicker*0.5, 0, 0, Math.PI*2);
+      ctx.fill();
+      // 火焰光晕
+      const glowGrad = ctx.createRadialGradient(torchX, torchY - 4*z, 0, torchX, torchY - 4*z, 18*z);
+      glowGrad.addColorStop(0, 'rgba(255,180,50,0.15)');
+      glowGrad.addColorStop(1, 'rgba(255,180,50,0)');
+      ctx.fillStyle = glowGrad;
+      ctx.beginPath();
+      ctx.arc(torchX, torchY - 4*z, 18*z, 0, Math.PI*2);
+      ctx.fill();
+    }
+    
+    // 门口地面标记（深色路径，指向门口）
+    const gateCenter = worldToScreen(camp.x, camp.y - size);
+    ctx.fillStyle = 'rgba(100,70,40,0.35)';
+    ctx.beginPath();
+    ctx.ellipse(gateCenter.x, gateCenter.y + 5*z, 28*z, 10*z, 0, 0, Math.PI*2);
+    ctx.fill();
+    // 路径延伸标记
+    const pathFar = worldToScreen(camp.x, camp.y - size - 30);
+    ctx.fillStyle = 'rgba(100,70,40,0.2)';
+    ctx.beginPath();
+    ctx.ellipse(pathFar.x, pathFar.y + 3*z, 20*z, 7*z, 0, 0, Math.PI*2);
+    ctx.fill();
+  }
+}
+
+function drawTree(tree) {
+  const p = worldToScreen(tree.x, tree.y);
+  const s = tree.size * game.camera.zoom;
+  const sway = Math.sin(game.time * tree.swaySpeed + tree.sway) * 2;
+
+  // 倒地动画
+  if (tree.fallAnim > 0 && tree.fallAnim < 1) {
+    tree.fallAnim = Math.min(tree.fallAnim + game.dt * 3, 1);
+    const fallAngle = tree.fallAnim * Math.PI * 0.45 * tree.fallDir;
+    
+    ctx.save();
+    ctx.translate(p.x, p.y);
+    ctx.rotate(fallAngle);
+    ctx.globalAlpha = 1 - tree.fallAnim * 0.6;
+    
+    // 树干
+    ctx.fillStyle = '#6B4226';
+    ctx.fillRect(-s*0.08, -s*0.8, s*0.16, s*0.8);
+    
+    // 树冠
+    for (let layer = 0; layer < 3; layer++) {
+      const ly = -s * (0.4 + layer * 0.35);
+      const lw = s * (0.7 - layer * 0.15);
+      const lh = s * 0.45;
+      ctx.beginPath();
+      ctx.moveTo(0, ly - lh);
+      ctx.lineTo(-lw/2, ly);
+      ctx.lineTo(lw/2, ly);
+      ctx.closePath();
+      ctx.fillStyle = '#2d8a4e';
+      ctx.fill();
+    }
+    
+    ctx.globalAlpha = 1;
+    ctx.restore();
+    
+    // 树桩
+    ctx.fillStyle = '#5a3518';
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y - 2*game.camera.zoom, s*0.12, s*0.06, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillRect(p.x - s*0.1, p.y - s*0.05, s*0.2, s*0.05);
+    return;
+  }
+
+  // 树干
+  ctx.fillStyle = '#6B4226';
+  ctx.fillRect(p.x - s*0.08 + sway*0.3, p.y - s*0.8, s*0.16, s*0.8);
+
+  // 树冠 (多层锥形)
+  for (let layer = 0; layer < 3; layer++) {
+    const ly = p.y - s * (0.4 + layer * 0.35);
+    const lw = s * (0.7 - layer * 0.15);
+    const lh = s * 0.45;
+
+    ctx.beginPath();
+    ctx.moveTo(p.x + sway, ly - lh);
+    ctx.lineTo(p.x - lw/2 + sway*0.5, ly);
+    ctx.lineTo(p.x + lw/2 + sway*0.5, ly);
+    ctx.closePath();
+    ctx.fillStyle = '#2d8a4e';
+    ctx.fill();
+
+    // 雪帽
+    ctx.beginPath();
+    ctx.moveTo(p.x + sway, ly - lh);
+    ctx.lineTo(p.x - lw * 0.3 + sway*0.7, ly - lh * 0.45);
+    ctx.lineTo(p.x + lw * 0.3 + sway*0.7, ly - lh * 0.45);
+    ctx.closePath();
+    ctx.fillStyle = `rgba(240,245,250,${tree.snowCap})`;
+    ctx.fill();
+  }
+
+  // 阴影
+  ctx.beginPath();
+  ctx.ellipse(p.x + s*0.3, p.y + s*0.05, s*0.3, s*0.1, 0, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,0,0,0.1)';
+  ctx.fill();
+}
+
+function drawRock(rock) {
+  const p = worldToScreen(rock.x, rock.y);
+  const s = rock.size * game.camera.zoom;
+
+  // 金黄色大石头 (金矿石)
+  ctx.beginPath();
+  ctx.moveTo(p.x - s * 0.6, p.y);
+  ctx.lineTo(p.x - s * 0.3, p.y - s * 0.7);
+  ctx.lineTo(p.x + s * 0.2, p.y - s * 0.8);
+  ctx.lineTo(p.x + s * 0.6, p.y - s * 0.3);
+  ctx.lineTo(p.x + s * 0.4, p.y + s * 0.1);
+  ctx.closePath();
+
+  const goldGrad = ctx.createLinearGradient(p.x - s*0.5, p.y - s*0.8, p.x + s*0.5, p.y);
+  goldGrad.addColorStop(0, '#FFD700');
+  goldGrad.addColorStop(0.5, '#FFA500');
+  goldGrad.addColorStop(1, '#CC8800');
+  ctx.fillStyle = goldGrad;
+  ctx.fill();
+
+  // 闪光
+  const sparkle = Math.sin(game.time * 3 + rock.x) * 0.5 + 0.5;
+  ctx.beginPath();
+  ctx.arc(p.x - s*0.1, p.y - s*0.5, s * 0.08, 0, Math.PI*2);
+  ctx.fillStyle = `rgba(255,255,200,${sparkle * 0.8})`;
+  ctx.fill();
+}
+
+function drawBuilding(b) {
+  const p = worldToScreen(camp.x + b.x, camp.y + b.y);
+  const z = game.camera.zoom;
+
+  if (b.type === 'archerTower' || b.type === 'archerTower2') {
+    const isHeavy = b.type === 'archerTower2';
+    // === 箭塔 - 木质高台 + 蓝色屋顶 + NPC弓箭手 ===
+    // 底座
+    ctx.fillStyle = isHeavy ? '#7a6355' : '#8B7355';
+    ctx.fillRect(p.x - 18*z, p.y - 10*z, 36*z, 10*z);
+    // 支柱
+    ctx.fillStyle = isHeavy ? '#6a5040' : '#7a6040';
+    ctx.fillRect(p.x - 14*z, p.y - 50*z, 6*z, 40*z);
+    ctx.fillRect(p.x + 8*z, p.y - 50*z, 6*z, 40*z);
+    // 交叉木
+    ctx.strokeStyle = '#6a5030';
+    ctx.lineWidth = 2*z;
+    ctx.beginPath();
+    ctx.moveTo(p.x - 14*z, p.y - 15*z);
+    ctx.lineTo(p.x + 14*z, p.y - 45*z);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(p.x + 14*z, p.y - 15*z);
+    ctx.lineTo(p.x - 14*z, p.y - 45*z);
+    ctx.stroke();
+    // 平台
+    ctx.fillStyle = '#9B8365';
+    ctx.fillRect(p.x - 20*z, p.y - 55*z, 40*z, 8*z);
+    // 护栏
+    ctx.strokeStyle = '#7a5e3d';
+    ctx.lineWidth = 1.5*z;
+    ctx.strokeRect(p.x - 19*z, p.y - 62*z, 38*z, 10*z);
+    // 屋顶颜色
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - 78*z);
+    ctx.lineTo(p.x - 24*z, p.y - 58*z);
+    ctx.lineTo(p.x + 24*z, p.y - 58*z);
+    ctx.closePath();
+    ctx.fillStyle = isHeavy ? '#cc3333' : '#4499cc'; // 重型箭塔红色屋顶
+    ctx.fill();
+    // 屋顶雪
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - 78*z);
+    ctx.lineTo(p.x - 16*z, p.y - 65*z);
+    ctx.lineTo(p.x + 16*z, p.y - 65*z);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(240,245,255,0.6)';
+    ctx.fill();
+
+    // === NPC 弓箭手 ===
+    const npcBob = Math.sin(b.npcAnim || 0) * 1.5*z;
+    ctx.fillStyle = isHeavy ? '#cc4444' : '#3399bb';
+    ctx.fillRect(p.x - 4*z, p.y - 62*z + npcBob, 8*z, 10*z);
+    ctx.fillStyle = '#FFD4B0';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y - 66*z + npcBob, 4*z, 0, Math.PI*2);
+    ctx.fill();
+    // 弓
+    ctx.strokeStyle = isHeavy ? '#cc0000' : '#8B6914';
+    ctx.lineWidth = 1.5*z;
+    ctx.beginPath();
+    ctx.arc(p.x + 6*z, p.y - 59*z + npcBob, 6*z, -0.8, 0.8);
+    ctx.stroke();
+    ctx.strokeStyle = '#ccc';
+    ctx.lineWidth = 0.8*z;
+    ctx.beginPath();
+    ctx.moveTo(p.x + 6*z + Math.cos(-0.8)*6*z, p.y - 59*z + npcBob + Math.sin(-0.8)*6*z);
+    ctx.lineTo(p.x + 6*z + Math.cos(0.8)*6*z, p.y - 59*z + npcBob + Math.sin(0.8)*6*z);
+    ctx.stroke();
+
+    // 标签
+    ctx.fillStyle = '#ffdd00';
+    ctx.font = `bold ${9*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText(isHeavy ? '🏹 重型箭塔' : '🏹 箭塔', p.x, p.y - 82*z);
+    if (isHeavy) {
+      ctx.fillStyle = '#ff6666';
+      ctx.font = `${7*z}px Arial`;
+      ctx.fillText(`DMG ${b.attackDamage}`, p.x, p.y - 88*z);
+    }
+
+  } else if (b.type === 'goldMineStation' || b.type === 'goldMineStation2') {
+    const isAdvanced = b.type === 'goldMineStation2';
+    // === 金矿站 ===
+    const s = 20*z;
+
+    // 矿洞入口
+    ctx.fillStyle = '#3a2a1a';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y - 2*z, 14*z, Math.PI, 0);
+    ctx.fill();
+    ctx.fillStyle = '#8a7a6a';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y - 2*z, 16*z, Math.PI, 0);
+    ctx.lineWidth = 3*z;
+    ctx.strokeStyle = isAdvanced ? '#FFD700' : '#6a5a4a';
+    ctx.stroke();
+
+    // 支撑木架
+    ctx.fillStyle = isAdvanced ? '#8B6914' : '#7a5e3d';
+    ctx.fillRect(p.x - 16*z, p.y - 22*z, 5*z, 20*z);
+    ctx.fillRect(p.x + 11*z, p.y - 22*z, 5*z, 20*z);
+    ctx.fillRect(p.x - 18*z, p.y - 24*z, 36*z, 5*z);
+
+    // 矿石堆
+    ctx.fillStyle = '#FFD700';
+    ctx.beginPath();
+    ctx.ellipse(p.x + 20*z, p.y + 2*z, 8*z, 5*z, 0, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = '#FFA500';
+    ctx.beginPath();
+    ctx.ellipse(p.x + 18*z, p.y - 1*z, 5*z, 3*z, 0, 0, Math.PI*2);
+    ctx.fill();
+    if (isAdvanced) {
+      // 更多矿石堆
+      ctx.fillStyle = '#FFD700';
+      ctx.beginPath();
+      ctx.ellipse(p.x - 20*z, p.y + 2*z, 6*z, 4*z, 0, 0, Math.PI*2);
+      ctx.fill();
+    }
+
+    // === NPC 矿工 ===
+    const npcPhase = b.npcAnim || 0;
+    const pickSwing = Math.sin(npcPhase) * 0.4;
+    const npcX = p.x - 5*z;
+    const npcY = p.y - 8*z;
+
+    ctx.fillStyle = isAdvanced ? '#dd9944' : '#cc8844';
+    ctx.fillRect(npcX - 3*z, npcY, 6*z, 9*z);
+    ctx.fillStyle = '#FFD4B0';
+    ctx.beginPath();
+    ctx.arc(npcX, npcY - 2*z, 4*z, 0, Math.PI*2);
+    ctx.fill();
+    ctx.fillStyle = '#FFDD00';
+    ctx.beginPath();
+    ctx.arc(npcX, npcY - 4*z, 4.5*z, Math.PI, 0);
+    ctx.fill();
+    ctx.save();
+    ctx.translate(npcX + 4*z, npcY + 2*z);
+    ctx.rotate(pickSwing);
+    ctx.strokeStyle = '#8B6914';
+    ctx.lineWidth = 2*z;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(8*z, -8*z);
+    ctx.stroke();
+    ctx.fillStyle = '#888';
+    ctx.fillRect(6*z, -10*z, 5*z, 3*z);
+    ctx.restore();
+
+    ctx.fillStyle = '#ffcc00';
+    ctx.font = `bold ${9*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText(isAdvanced ? '⛏️ 高级矿站' : '⛏️ 金矿站', p.x, p.y - 30*z);
+
+    const sparkle = Math.sin(game.time * 3) * 0.3 + 0.7;
+    ctx.fillStyle = `rgba(255,215,0,${sparkle})`;
+    ctx.font = `${7*z}px Arial`;
+    ctx.fillText(`+${Math.floor(b.mineRate)}/${b.mineCdMax}s`, p.x, p.y - 38*z);
+
+  } else if (b.type === 'vehicleWorkshop') {
+    // === 改装工坊 ===
+    // 工棚底座
+    ctx.fillStyle = '#7a6a5a';
+    ctx.fillRect(p.x - 24*z, p.y - 5*z, 48*z, 10*z);
+
+    // 工棚主体
+    ctx.fillStyle = '#8a7a6a';
+    ctx.fillRect(p.x - 22*z, p.y - 35*z, 44*z, 30*z);
+    ctx.fillStyle = '#6a5a4a';
+    ctx.fillRect(p.x - 22*z, p.y - 35*z, 44*z, 4*z);
+
+    // 铁皮屋顶
+    ctx.fillStyle = '#889098';
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - 48*z);
+    ctx.lineTo(p.x - 26*z, p.y - 35*z);
+    ctx.lineTo(p.x + 26*z, p.y - 35*z);
+    ctx.closePath();
+    ctx.fill();
+
+    // 门口
+    ctx.fillStyle = '#3a2a1a';
+    ctx.fillRect(p.x - 8*z, p.y - 20*z, 16*z, 15*z);
+
+    // 工具架
+    ctx.fillStyle = '#aaa';
+    ctx.fillRect(p.x + 14*z, p.y - 28*z, 2*z, 18*z);
+    // 扳手
+    ctx.fillStyle = '#ccc';
+    ctx.fillRect(p.x + 12*z, p.y - 25*z, 6*z, 2*z);
+    // 锤子
+    ctx.fillStyle = '#ccc';
+    ctx.fillRect(p.x + 12*z, p.y - 20*z, 6*z, 2*z);
+
+    // 齿轮装饰（动态旋转）
+    const gearAngle = game.time * 2;
+    ctx.save();
+    ctx.translate(p.x - 16*z, p.y - 22*z);
+    ctx.rotate(gearAngle);
+    ctx.strokeStyle = '#FFD700';
+    ctx.lineWidth = 1.5*z;
+    ctx.beginPath();
+    ctx.arc(0, 0, 5*z, 0, Math.PI*2);
+    ctx.stroke();
+    for (let i = 0; i < 6; i++) {
+      const a = i * Math.PI / 3;
+      ctx.beginPath();
+      ctx.moveTo(Math.cos(a) * 4*z, Math.sin(a) * 4*z);
+      ctx.lineTo(Math.cos(a) * 7*z, Math.sin(a) * 7*z);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // 标签
+    ctx.fillStyle = '#00ffcc';
+    ctx.font = `bold ${9*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText('🔧 改装工坊', p.x, p.y - 52*z);
+    ctx.fillStyle = '#FFD700';
+    ctx.font = `${7*z}px Arial`;
+    ctx.fillText(`车辆 Lv.${vehicleUpgrade.level}`, p.x, p.y - 58*z);
+
+  } else if (b.type === 'healStation') {
+    // === 医疗站 ===
+    b.npcAnim = (b.npcAnim || 0) + game.dt * 2;
+    b.healPulse = (b.healPulse || 0) + game.dt;
+
+    // 底座
+    ctx.fillStyle = '#e8e8e8';
+    ctx.fillRect(p.x - 20*z, p.y - 5*z, 40*z, 8*z);
+
+    // 主体建筑（白色医疗小屋）
+    ctx.fillStyle = '#f0f0f0';
+    ctx.fillRect(p.x - 18*z, p.y - 35*z, 36*z, 30*z);
+    // 侧面阴影
+    ctx.fillStyle = '#d0d0d0';
+    ctx.fillRect(p.x + 10*z, p.y - 35*z, 8*z, 30*z);
+
+    // 屋顶（红色十字屋顶）
+    ctx.fillStyle = '#dd4444';
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - 50*z);
+    ctx.lineTo(p.x - 22*z, p.y - 35*z);
+    ctx.lineTo(p.x + 22*z, p.y - 35*z);
+    ctx.closePath();
+    ctx.fill();
+    // 屋顶雪
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y - 50*z);
+    ctx.lineTo(p.x - 14*z, p.y - 42*z);
+    ctx.lineTo(p.x + 14*z, p.y - 42*z);
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(240,245,255,0.5)';
+    ctx.fill();
+
+    // 红十字标记（建筑正面）
+    const crossX = p.x;
+    const crossY = p.y - 22*z;
+    ctx.fillStyle = '#dd3333';
+    ctx.fillRect(crossX - 2.5*z, crossY - 7*z, 5*z, 14*z);
+    ctx.fillRect(crossX - 7*z, crossY - 2.5*z, 14*z, 5*z);
+    // 白色边框
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth = 0.8*z;
+    ctx.strokeRect(crossX - 2.5*z, crossY - 7*z, 5*z, 14*z);
+    ctx.strokeRect(crossX - 7*z, crossY - 2.5*z, 14*z, 5*z);
+
+    // 门
+    ctx.fillStyle = '#aa3333';
+    ctx.fillRect(p.x - 5*z, p.y - 14*z, 10*z, 9*z);
+    // 门上小窗
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(p.x - 2.5*z, p.y - 12*z, 5*z, 3*z);
+
+    // NPC 护士/医生
+    const npcBob = Math.sin(b.npcAnim) * 1*z;
+    // 身体（白色）
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(p.x + 16*z, p.y - 16*z + npcBob, 6*z, 10*z);
+    // 头
+    ctx.fillStyle = '#FFD4B0';
+    ctx.beginPath();
+    ctx.arc(p.x + 19*z, p.y - 19*z + npcBob, 3.5*z, 0, Math.PI*2);
+    ctx.fill();
+    // 护士帽
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(p.x + 16*z, p.y - 23*z + npcBob, 6*z, 3*z);
+    ctx.fillStyle = '#dd3333';
+    ctx.fillRect(p.x + 17.5*z, p.y - 22.5*z + npcBob, 3*z, 2*z);
+
+    // 治疗光环脉冲动画
+    const healPulseAlpha = Math.sin(b.healPulse * 2) * 0.15 + 0.15;
+    const healPulseR = 30*z + Math.sin(b.healPulse * 2) * 8*z;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y - 15*z, healPulseR, 0, Math.PI*2);
+    ctx.fillStyle = `rgba(100,255,100,${healPulseAlpha})`;
+    ctx.fill();
+    ctx.strokeStyle = `rgba(100,255,100,${healPulseAlpha + 0.1})`;
+    ctx.lineWidth = 1.5*z;
+    ctx.stroke();
+
+    // 标签
+    ctx.fillStyle = '#44ff88';
+    ctx.font = `bold ${9*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText('🏥 医疗站', p.x, p.y - 54*z);
+    ctx.fillStyle = '#88ffaa';
+    ctx.font = `${7*z}px Arial`;
+    ctx.fillText(`回血 +${b.healBonus}/s`, p.x, p.y - 60*z);
+  }
+}
+
+function drawBuildSpot(spot) {
+  const p = worldToScreen(camp.x + spot.x, camp.y + spot.y);
+  const z = game.camera.zoom;
+  const dep = spot.deposited;
+  const cost = spot.cost;
+
+  // 计算总进度
+  const totalCost = (cost.wood || 0) + (cost.meat || 0) + (cost.gold || 0);
+  const totalDep = (dep.wood || 0) + (dep.meat || 0) + (dep.gold || 0);
+  const progress = totalCost > 0 ? totalDep / totalCost : 0;
+
+  // 地基（根据进度显示不同颜色）
+  const baseSize = 28*z;
+  ctx.fillStyle = progress > 0 ? `rgba(160,120,60,${0.3 + progress * 0.4})` : 'rgba(100,80,50,0.2)';
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y, baseSize, baseSize * 0.5, 0, 0, Math.PI*2);
+  ctx.fill();
+
+  // 如果有进度，画脚手架
+  if (progress > 0) {
+    const scaffoldH = 40*z * progress;
+    ctx.fillStyle = '#8B7355';
+    ctx.globalAlpha = 0.4 + progress * 0.6;
+    // 左柱
+    ctx.fillRect(p.x - 16*z, p.y - scaffoldH, 4*z, scaffoldH);
+    // 右柱
+    ctx.fillRect(p.x + 12*z, p.y - scaffoldH, 4*z, scaffoldH);
+    // 横梁
+    if (progress > 0.3) {
+      ctx.fillRect(p.x - 16*z, p.y - scaffoldH * 0.5, 32*z, 3*z);
+    }
+    if (progress > 0.6) {
+      ctx.fillRect(p.x - 16*z, p.y - scaffoldH, 32*z, 3*z);
+    }
+    ctx.globalAlpha = 1;
+
+    // 已放置的材料堆
+    if (dep.wood > 0) {
+      const woodPileW = Math.min(dep.wood / (cost.wood || 1), 1) * 20*z;
+      ctx.fillStyle = '#8B6914';
+      ctx.fillRect(p.x - woodPileW/2 - 8*z, p.y - 4*z, woodPileW, 4*z);
+      ctx.fillStyle = '#9B7924';
+      ctx.fillRect(p.x - woodPileW/2 - 8*z, p.y - 7*z, woodPileW * 0.8, 3*z);
+    }
+    if (dep.meat > 0) {
+      const meatPileW = Math.min(dep.meat / (cost.meat || 1), 1) * 14*z;
+      ctx.fillStyle = '#cc4444';
+      ctx.beginPath();
+      ctx.ellipse(p.x + 10*z, p.y - 3*z, meatPileW/2, 3*z, 0, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  // 虚线建造框（四角括号）
+  ctx.setLineDash([4*z, 4*z]);
+  ctx.strokeStyle = progress > 0 ? 'rgba(100,255,100,0.5)' : 'rgba(255,255,255,0.4)';
+  ctx.lineWidth = 1.5*z;
+  const size = 25*z;
+  const cornerLen = 8*z;
+  // 左上
+  ctx.beginPath();
+  ctx.moveTo(p.x - size, p.y - size + cornerLen);
+  ctx.lineTo(p.x - size, p.y - size);
+  ctx.lineTo(p.x - size + cornerLen, p.y - size);
+  ctx.stroke();
+  // 右上
+  ctx.beginPath();
+  ctx.moveTo(p.x + size - cornerLen, p.y - size);
+  ctx.lineTo(p.x + size, p.y - size);
+  ctx.lineTo(p.x + size, p.y - size + cornerLen);
+  ctx.stroke();
+  // 右下
+  ctx.beginPath();
+  ctx.moveTo(p.x + size, p.y + size - cornerLen);
+  ctx.lineTo(p.x + size, p.y + size);
+  ctx.lineTo(p.x + size - cornerLen, p.y + size);
+  ctx.stroke();
+  // 左下
+  ctx.beginPath();
+  ctx.moveTo(p.x - size + cornerLen, p.y + size);
+  ctx.lineTo(p.x - size, p.y + size);
+  ctx.lineTo(p.x - size, p.y + size - cornerLen);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // === 建筑名称 ===
+  ctx.font = `bold ${10*z}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 2.5;
+  const typeIcon = spot.buildType === 'archerTower' || spot.buildType === 'archerTower2' ? '🏹' : spot.buildType === 'healStation' ? '🏥' : spot.buildType === 'vehicleWorkshop' ? '🔧' : '⛏️';
+  ctx.strokeText(`${typeIcon} ${spot.label}`, p.x, p.y - size - 8*z);
+  ctx.fillText(`${typeIcon} ${spot.label}`, p.x, p.y - size - 8*z);
+
+  // === 进度条 ===
+  const barW = 44*z;
+  const barH = 6*z;
+  const barX = p.x - barW/2;
+  const barY = p.y - size - 4*z;
+  // 背景
+  ctx.fillStyle = 'rgba(0,0,0,0.5)';
+  roundRect(ctx, barX, barY, barW, barH, 2*z);
+  ctx.fill();
+  // 进度
+  if (progress > 0) {
+    ctx.fillStyle = spot.phase === 2 ? '#44aaff' : '#44cc44';
+    roundRect(ctx, barX, barY, barW * progress, barH, 2*z);
+    ctx.fill();
+  }
+  // 百分比
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${5*z}px Arial`;
+  ctx.fillText(`${Math.floor(progress * 100)}%`, p.x, barY + barH - 1*z);
+
+  // === 材料需求面板 ===
+  const hasGold = (cost.gold || 0) > 0;
+  const panelH = hasGold ? 34*z : 22*z;
+  const panelY = p.y + size + 4*z;
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  roundRect(ctx, p.x - 40*z, panelY, 80*z, panelH, 4*z);
+  ctx.fill();
+
+  ctx.font = `bold ${8*z}px Arial`;
+  ctx.textAlign = 'center';
+
+  // 木材状态
+  const woodNeed = (cost.wood || 0) - dep.wood;
+  if (cost.wood > 0) {
+    if (woodNeed <= 0) {
+      ctx.fillStyle = '#88ff88';
+      ctx.fillText(`🪵 ✔`, p.x - 18*z, panelY + 14*z);
+    } else {
+      ctx.fillStyle = dep.wood > 0 ? '#FFE0A0' : '#ffffff';
+      ctx.fillText(`🪵 ${dep.wood}/${cost.wood}`, p.x - 18*z, panelY + 14*z);
+    }
+  }
+
+  // 肉类状态
+  const meatNeed = (cost.meat || 0) - dep.meat;
+  if (cost.meat > 0) {
+    if (meatNeed <= 0) {
+      ctx.fillStyle = '#88ff88';
+      ctx.fillText(`🥩 ✔`, p.x + 18*z, panelY + 14*z);
+    } else {
+      ctx.fillStyle = dep.meat > 0 ? '#FFB0B0' : '#ffffff';
+      ctx.fillText(`🥩 ${dep.meat}/${cost.meat}`, p.x + 18*z, panelY + 14*z);
+    }
+  } else {
+    ctx.fillStyle = '#888';
+    ctx.fillText(`🥩 ---`, p.x + 18*z, panelY + 14*z);
+  }
+
+  // 金子状态（如果需要）
+  if (hasGold) {
+    const goldNeed = (cost.gold || 0) - (dep.gold || 0);
+    if (goldNeed <= 0) {
+      ctx.fillStyle = '#88ff88';
+      ctx.fillText(`💰 ✔`, p.x, panelY + 28*z);
+    } else {
+      ctx.fillStyle = (dep.gold || 0) > 0 ? '#FFE070' : '#ffffff';
+      ctx.fillText(`💰 ${dep.gold || 0}/${cost.gold}`, p.x, panelY + 28*z);
+    }
+  }
+}
+
+function drawResource(r) {
+  const p = worldToScreen(r.x, r.y);
+  const z = game.camera.zoom;
+  const bob = Math.sin(r.bobPhase) * 3;
+
+  ctx.font = `${16*z}px Arial`;
+  ctx.textAlign = 'center';
+  if (r.type === 'wood') {
+    ctx.fillText('🪵', p.x, p.y - 5 + bob);
+  } else if (r.type === 'meat') {
+    ctx.fillText('🥩', p.x, p.y - 5 + bob);
+  } else if (r.type === 'gold') {
+    ctx.fillText('💰', p.x, p.y - 5 + bob);
+  }
+
+  // 数量
+  ctx.font = `bold ${9*z}px Arial`;
+  ctx.fillStyle = '#ffffff';
+  ctx.strokeStyle = '#000000';
+  ctx.lineWidth = 2;
+  ctx.strokeText(`+${r.amount}`, p.x, p.y - 15 + bob);
+  ctx.fillText(`+${r.amount}`, p.x, p.y - 15 + bob);
+}
+
+function drawEnemy(e) {
+  if (e.state === 'dead') {
+    // 死亡的熊倒地
+    const p = worldToScreen(e.x, e.y);
+    const z = game.camera.zoom;
+    const alpha = Math.max(0, e.deathTimer / 3);
+
+    ctx.globalAlpha = alpha;
+    // 倒地的熊身体
+    ctx.fillStyle = '#e8e0d8';
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y - 5*z, 22*z, 10*z, 0.3, 0, Math.PI*2);
+    ctx.fill();
+    // X 眼睛
+    ctx.strokeStyle = '#ff0000';
+    ctx.lineWidth = 2*z;
+    ctx.beginPath();
+    ctx.moveTo(p.x - 8*z, p.y - 10*z); ctx.lineTo(p.x - 4*z, p.y - 6*z);
+    ctx.moveTo(p.x - 4*z, p.y - 10*z); ctx.lineTo(p.x - 8*z, p.y - 6*z);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    return;
+  }
+
+  const p = worldToScreen(e.x, e.y);
+  const z = game.camera.zoom;
+
+  // 阴影
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y + 2*z, 18*z, 7*z, 0, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.fill();
+
+  // 北极熊身体
+  const walkBob = Math.sin(e.animPhase) * 2 * z;
+
+  // 身体
+  ctx.fillStyle = '#f0e8e0';
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y - 12*z + walkBob, 18*z, 14*z, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.strokeStyle = '#d0c8c0';
+  ctx.lineWidth = 1*z;
+  ctx.stroke();
+
+  // 头
+  const headX = p.x + Math.cos(e.facing) * 12*z;
+  const headY = p.y - 18*z + Math.sin(e.facing) * 5*z + walkBob;
+  ctx.fillStyle = '#f5ede5';
+  ctx.beginPath();
+  ctx.arc(headX, headY, 8*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // 耳朵
+  ctx.fillStyle = '#e0d8d0';
+  ctx.beginPath();
+  ctx.arc(headX - 5*z, headY - 6*z, 3*z, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(headX + 5*z, headY - 6*z, 3*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // 眼睛
+  ctx.fillStyle = '#333';
+  ctx.beginPath();
+  ctx.arc(headX - 3*z, headY - 2*z, 1.5*z, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(headX + 3*z, headY - 2*z, 1.5*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // 鼻子
+  ctx.fillStyle = '#555';
+  ctx.beginPath();
+  ctx.arc(headX, headY + 2*z, 2*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // 腿
+  const legPhase = e.animPhase;
+  ctx.fillStyle = '#e8e0d8';
+  for (let leg = 0; leg < 4; leg++) {
+    const lx = p.x + (leg < 2 ? -8 : 8) * z;
+    const ly = p.y + 2*z + Math.sin(legPhase + leg * 1.2) * 3 * z;
+    ctx.fillRect(lx - 3*z, ly - 3*z, 6*z, 6*z);
+  }
+
+  // 血条
+  if (e.hp < e.maxHp) {
+    const barW = 30*z;
+    const barH = 4*z;
+    const barX = p.x - barW/2;
+    const barY = p.y - 32*z;
+    ctx.fillStyle = '#333';
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = '#ff3333';
+    ctx.fillRect(barX, barY, barW * (e.hp / e.maxHp), barH);
+  }
+
+  // 攻击提示
+  if (e.state === 'attack') {
+    ctx.font = `${12*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText('💢', p.x + 12*z, p.y - 28*z);
+  }
+}
+
+function drawAICamp(ac) {
+  const z = game.camera.zoom;
+  const size = ac.fenceSize;
+  const cp = worldToScreen(ac.x, ac.y);
+
+  // 如果营地被摧毁，显示废墟
+  if (ac.destroyed) {
+    // 废墟地面
+    const corners = [
+      worldToScreen(ac.x, ac.y - size),
+      worldToScreen(ac.x + size, ac.y),
+      worldToScreen(ac.x, ac.y + size),
+      worldToScreen(ac.x - size, ac.y),
+    ];
+    ctx.beginPath();
+    ctx.moveTo(corners[0].x, corners[0].y);
+    corners.forEach((c, i) => { if (i > 0) ctx.lineTo(c.x, c.y); });
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(60,40,30,0.3)';
+    ctx.fill();
+
+    // 废墟碎片
+    ctx.fillStyle = '#5a3a2a';
+    for (let i = 0; i < 6; i++) {
+      const rx = cp.x + Math.sin(i * 1.3) * 20*z;
+      const ry = cp.y + Math.cos(i * 1.7) * 12*z;
+      ctx.fillRect(rx - 4*z, ry - 2*z, 8*z, 4*z);
+    }
+    // 火焰残迹
+    const flicker = Math.sin(game.time * 3) * 0.3 + 0.5;
+    ctx.fillStyle = `rgba(255,100,30,${flicker * 0.4})`;
+    ctx.beginPath();
+    ctx.arc(cp.x, cp.y - 5*z, 15*z, 0, Math.PI*2);
+    ctx.fill();
+
+    // 高亮掉落提示（闪烁金色光圈）
+    const highlightPulse = Math.sin(game.time * 4) * 0.3 + 0.7;
+    ctx.strokeStyle = `rgba(255,215,0,${highlightPulse})`;
+    ctx.lineWidth = 3*z;
+    ctx.setLineDash([8*z, 4*z]);
+    ctx.beginPath();
+    ctx.arc(cp.x, cp.y, 35*z, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // 废墟标签
+    ctx.fillStyle = '#888';
+    ctx.font = `bold ${10*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText(`💀 ${ac.name} (已摧毁)`, cp.x, cp.y - 30*z);
+    return;
+  }
+
+  // 菱形地面
+  const corners = [
+    worldToScreen(ac.x, ac.y - size),
+    worldToScreen(ac.x + size, ac.y),
+    worldToScreen(ac.x, ac.y + size),
+    worldToScreen(ac.x - size, ac.y),
+  ];
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  corners.forEach((c, i) => { if (i > 0) ctx.lineTo(c.x, c.y); });
+  ctx.closePath();
+  ctx.fillStyle = 'rgba(120,80,60,0.4)';
+  ctx.fill();
+
+  // 简单围栏（菱形4条边）
+  ctx.strokeStyle = ac.color;
+  ctx.lineWidth = 2.5 * z;
+  ctx.setLineDash([6*z, 4*z]);
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  corners.forEach((c, i) => { if (i > 0) ctx.lineTo(c.x, c.y); });
+  ctx.closePath();
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 围栏柱子
+  const pts = 6;
+  for (let side = 0; side < 4; side++) {
+    const c1 = corners[side];
+    const c2 = corners[(side + 1) % 4];
+    for (let i = 0; i <= pts; i++) {
+      const t = i / pts;
+      const px = lerp(c1.x, c2.x, t);
+      const py = lerp(c1.y, c2.y, t);
+      const postH = 12 * z;
+      const postW = 3.5 * z;
+      ctx.fillStyle = '#6a4a2a';
+      ctx.fillRect(px - postW/2, py - postH, postW, postH);
+      // 尖顶
+      ctx.fillStyle = ac.color;
+      ctx.beginPath();
+      ctx.moveTo(px, py - postH - 3*z);
+      ctx.lineTo(px - postW/2, py - postH);
+      ctx.lineTo(px + postW/2, py - postH);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // 营地中心帐篷
+  // 帐篷底部
+  ctx.fillStyle = '#8a6a4a';
+  ctx.beginPath();
+  ctx.ellipse(cp.x, cp.y + 4*z, 22*z, 10*z, 0, 0, Math.PI*2);
+  ctx.fill();
+  // 帐篷主体
+  ctx.fillStyle = ac.color;
+  ctx.globalAlpha = 0.7;
+  ctx.beginPath();
+  ctx.moveTo(cp.x, cp.y - 30*z);
+  ctx.lineTo(cp.x - 22*z, cp.y + 4*z);
+  ctx.lineTo(cp.x + 22*z, cp.y + 4*z);
+  ctx.closePath();
+  ctx.fill();
+  ctx.globalAlpha = 1;
+  // 帐篷深色侧面
+  ctx.fillStyle = 'rgba(0,0,0,0.2)';
+  ctx.beginPath();
+  ctx.moveTo(cp.x, cp.y - 30*z);
+  ctx.lineTo(cp.x + 22*z, cp.y + 4*z);
+  ctx.lineTo(cp.x + 5*z, cp.y + 4*z);
+  ctx.closePath();
+  ctx.fill();
+  // 帐篷门口
+  ctx.fillStyle = '#3a2a1a';
+  ctx.beginPath();
+  ctx.arc(cp.x, cp.y + 2*z, 7*z, Math.PI, 0);
+  ctx.fill();
+
+  // === 防御箭塔（左侧） ===
+  if (ac.hasArcher) {
+    const towerX = cp.x - 35*z;
+    const towerY = cp.y + 5*z;
+    // 塔身
+    ctx.fillStyle = '#6a4a2a';
+    ctx.fillRect(towerX - 5*z, towerY - 35*z, 10*z, 35*z);
+    // 平台
+    ctx.fillStyle = '#8a6a4a';
+    ctx.fillRect(towerX - 8*z, towerY - 38*z, 16*z, 5*z);
+    // 屋顶
+    ctx.fillStyle = ac.color;
+    ctx.beginPath();
+    ctx.moveTo(towerX, towerY - 50*z);
+    ctx.lineTo(towerX - 10*z, towerY - 38*z);
+    ctx.lineTo(towerX + 10*z, towerY - 38*z);
+    ctx.closePath();
+    ctx.fill();
+    // 弓手小人
+    const bowBob = Math.sin(game.time * 2) * 1*z;
+    ctx.fillStyle = ac.color;
+    ctx.fillRect(towerX - 2.5*z, towerY - 44*z + bowBob, 5*z, 7*z);
+    ctx.fillStyle = '#FFD4B0';
+    ctx.beginPath();
+    ctx.arc(towerX, towerY - 47*z + bowBob, 3*z, 0, Math.PI*2);
+    ctx.fill();
+    // 标签
+    ctx.fillStyle = ac.color;
+    ctx.font = `bold ${7*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText('🏹', towerX, towerY - 52*z);
+  }
+
+  // 营地旗帜
+  ctx.fillStyle = '#5a3a1a';
+  ctx.fillRect(cp.x + 22*z, cp.y - 35*z, 2*z, 40*z);
+  // 旗帜布
+  const flagFlap = Math.sin(game.time * 3) * 3*z;
+  ctx.fillStyle = ac.color;
+  ctx.beginPath();
+  ctx.moveTo(cp.x + 24*z, cp.y - 35*z);
+  ctx.lineTo(cp.x + 40*z + flagFlap, cp.y - 30*z);
+  ctx.lineTo(cp.x + 38*z + flagFlap, cp.y - 22*z);
+  ctx.lineTo(cp.x + 24*z, cp.y - 25*z);
+  ctx.closePath();
+  ctx.fill();
+
+  // 资源箱（显示AI营地有多少资源可抢）
+  const boxP = worldToScreen(ac.x - 25, ac.y + 15);
+  ctx.fillStyle = '#7a5a3a';
+  ctx.fillRect(boxP.x - 10*z, boxP.y - 10*z, 20*z, 10*z);
+  ctx.strokeStyle = '#5a3a1a';
+  ctx.lineWidth = 1*z;
+  ctx.strokeRect(boxP.x - 10*z, boxP.y - 10*z, 20*z, 10*z);
+  // 金色闪光
+  if (ac.resources.gold > 0) {
+    const sparkle = Math.sin(game.time * 4 + ac.x) * 0.4 + 0.6;
+    ctx.fillStyle = `rgba(255,215,0,${sparkle})`;
+    ctx.beginPath();
+    ctx.arc(boxP.x, boxP.y - 5*z, 3*z, 0, Math.PI*2);
+    ctx.fill();
+  }
+
+  // 营地名称标签
+  ctx.font = `bold ${10*z}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.strokeStyle = '#000';
+  ctx.lineWidth = 2.5;
+  ctx.strokeText(`⚔ ${ac.name}`, cp.x, cp.y - 38*z);
+  ctx.fillStyle = ac.color;
+  ctx.fillText(`⚔ ${ac.name}`, cp.x, cp.y - 38*z);
+
+  // === 营地血条 ===
+  const hpBarW = 60*z;
+  const hpBarH = 6*z;
+  const hpBarX = cp.x - hpBarW/2;
+  const hpBarY = cp.y - 46*z;
+  // 背景
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(hpBarX - 1, hpBarY - 1, hpBarW + 2, hpBarH + 2);
+  // 血量
+  const hpRatio = ac.hp / ac.maxHp;
+  ctx.fillStyle = hpRatio > 0.5 ? '#cc4444' : hpRatio > 0.25 ? '#cc8844' : '#ff2222';
+  ctx.fillRect(hpBarX, hpBarY, hpBarW * hpRatio, hpBarH);
+  // 文字
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${5*z}px Arial`;
+  ctx.fillText(`${Math.ceil(ac.hp)}/${ac.maxHp}`, cp.x, hpBarY + hpBarH - 1);
+  // 低血量警告闪烁
+  if (hpRatio < 0.3) {
+    const pulse = Math.sin(game.time * 6) * 0.4 + 0.4;
+    ctx.strokeStyle = `rgba(255,0,0,${pulse})`;
+    ctx.lineWidth = 2*z;
+    ctx.strokeRect(hpBarX - 2, hpBarY - 2, hpBarW + 4, hpBarH + 4);
+  }
+
+  // 资源数量
+  ctx.font = `${8*z}px Arial`;
+  ctx.fillStyle = '#FFD700';
+  ctx.fillText(`💰${ac.resources.gold} 🪵${ac.resources.wood} 🥩${ac.resources.meat}`, cp.x, cp.y - 54*z);
+
+  // 进攻倒计时提示
+  if (ac.raidCd < 10 && !ac.raiding) {
+    const warn = Math.sin(game.time * 5) > 0;
+    if (warn) {
+      ctx.fillStyle = '#ff4444';
+      ctx.font = `bold ${9*z}px Arial`;
+      ctx.fillText(`⚠ 准备进攻! ${Math.ceil(ac.raidCd)}s`, cp.x, cp.y - 62*z);
+    }
+  }
+  if (ac.raiding) {
+    ctx.fillStyle = '#ff0000';
+    ctx.font = `bold ${10*z}px Arial`;
+    ctx.fillText('🗡️ 正在进攻!', cp.x, cp.y - 62*z);
+  }
+}
+
+function drawAINPC(npc) {
+  const p = worldToScreen(npc.x, npc.y);
+  const z = game.camera.zoom;
+
+  if (npc.state === 'dead') {
+    const alpha = Math.max(0, Math.min(npc.deathTimer / 15, 1));
+    if (alpha <= 0) return;
+    ctx.globalAlpha = alpha;
+    // 残骸
+    ctx.fillStyle = npc.color;
+    ctx.beginPath();
+    ctx.ellipse(p.x, p.y - 2*z, 12*z, 5*z, 0.3, 0, Math.PI*2);
+    ctx.fill();
+    // 冒烟
+    ctx.fillStyle = 'rgba(60,60,60,0.3)';
+    ctx.beginPath();
+    ctx.arc(p.x, p.y - 10*z, 6*z, 0, Math.PI*2);
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    return;
+  }
+
+  // 更新动画
+  npc.firePhase = (npc.firePhase || 0) + game.dt * 4;
+  npc.cargoAnim = (npc.cargoAnim || 0) + game.dt * (npc.state === 'raid' ? 5 : 2);
+
+  // 阴影
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y + 2*z, 14*z, 5*z, 0, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.fill();
+
+  const isMoving = (npc.state !== 'idle');
+  const wobble = isMoving ? Math.sin(npc.cargoAnim) * 1*z : 0;
+  const carW = 20*z;
+  const carH = 24*z;
+
+  // === 车轮 ===
+  ctx.fillStyle = '#444';
+  ctx.beginPath();
+  ctx.ellipse(p.x - 8*z, p.y + 1*z, 3.5*z, 2*z, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(p.x + 8*z, p.y + 1*z, 3.5*z, 2*z, 0, 0, Math.PI*2);
+  ctx.fill();
+  // 辐条
+  const wa = npc.cargoAnim * 2;
+  ctx.strokeStyle = '#666';
+  ctx.lineWidth = 0.8*z;
+  for (let w = 0; w < 2; w++) {
+    const wx = p.x + (w === 0 ? -8 : 8)*z;
+    const wy = p.y + 1*z;
+    for (let i = 0; i < 3; i++) {
+      const a = wa + i * Math.PI * 2 / 3;
+      ctx.beginPath();
+      ctx.moveTo(wx, wy);
+      ctx.lineTo(wx + Math.cos(a) * 2.8*z, wy + Math.sin(a) * 1.6*z);
+      ctx.stroke();
+    }
+  }
+
+  // === 底盘 ===
+  ctx.fillStyle = npc.color;
+  ctx.globalAlpha = 0.6;
+  ctx.fillRect(p.x - 11*z, p.y - 1*z, 22*z, 2.5*z);
+  ctx.globalAlpha = 1;
+
+  // === 车身主体 ===
+  const bodyColor = npc.color;
+  ctx.fillStyle = bodyColor;
+  ctx.globalAlpha = 0.85;
+  ctx.fillRect(p.x - carW/2, p.y - carH * 0.5 + wobble, carW, carH * 0.5);
+  ctx.globalAlpha = 1;
+  // 车身边框
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 1*z;
+  ctx.strokeRect(p.x - carW/2, p.y - carH * 0.5 + wobble, carW, carH * 0.5);
+
+  // === 顶棚 ===
+  ctx.fillStyle = npc.color;
+  const roofY = p.y - carH * 0.5 + wobble - 3*z;
+  ctx.fillRect(p.x - carW/2 - 2*z, roofY, carW + 4*z, 4*z);
+
+  // === 烟囱 ===
+  ctx.fillStyle = '#666';
+  ctx.fillRect(p.x - 2.5*z, roofY - 9*z, 5*z, 9*z);
+  ctx.fillStyle = '#888';
+  ctx.beginPath();
+  ctx.arc(p.x, roofY - 9*z, 3.5*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // === 火焰 ===
+  const ff = Math.sin(npc.firePhase) * 2;
+  ctx.fillStyle = `rgba(255,${140 + ff * 8},30,0.85)`;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y - 4*z, (4 + ff * 0.5)*z, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = 'rgba(255,200,50,0.6)';
+  ctx.beginPath();
+  ctx.arc(p.x, p.y - 5*z, 2.5*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // === 小人 ===
+  ctx.fillStyle = npc.color;
+  ctx.beginPath();
+  ctx.arc(p.x, roofY - 4*z + wobble, 3.5*z, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillRect(p.x - 2.5*z, roofY + wobble, 5*z, 4*z);
+  // 小人头
+  ctx.fillStyle = '#FFD4B0';
+  ctx.beginPath();
+  ctx.arc(p.x, roofY - 6*z + wobble, 3*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // 携带资源标记
+  if (npc.carryType && npc.carryAmount > 0) {
+    ctx.font = `${8*z}px Arial`;
+    ctx.textAlign = 'center';
+    const icon = npc.carryType === 'wood' ? '🪵' : npc.carryType === 'meat' ? '🥩' : '💰';
+    ctx.fillText(icon, p.x - 10*z, p.y - 3*z + wobble);
+  }
+
+  // 血条
+  if (npc.hp < npc.maxHp) {
+    const barW = 24*z;
+    const barH = 3*z;
+    const barX = p.x - barW/2;
+    const barY = roofY - 12*z + wobble;
+    ctx.fillStyle = '#333';
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.fillStyle = npc.color;
+    ctx.fillRect(barX, barY, barW * (npc.hp / npc.maxHp), barH);
+  }
+
+  // Raid状态下的红色闪烁
+  if (npc.state === 'raid') {
+    const flash = Math.sin(game.time * 8) > 0;
+    if (flash) {
+      ctx.font = `${8*z}px Arial`;
+      ctx.textAlign = 'center';
+      ctx.fillText('🗡️', p.x, roofY - 14*z + wobble);
+    }
+  }
+}
+
+function drawPlayer() {
+  const p = worldToScreen(player.x, player.y);
+  const z = game.camera.zoom;
+
+  // 热量范围圈（也表示自动采集范围）
+  ctx.beginPath();
+  ctx.arc(p.x, p.y - 10*z, player.autoChopRange * z * 0.9, 0, Math.PI*2);
+  ctx.strokeStyle = 'rgba(100,180,220,0.15)';
+  ctx.lineWidth = 1.5*z;
+  ctx.setLineDash([5*z, 3*z]);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // 热量光晕
+  const heatGrad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, 50*z);
+  heatGrad.addColorStop(0, 'rgba(255,120,40,0.15)');
+  heatGrad.addColorStop(1, 'rgba(255,120,40,0)');
+  ctx.fillStyle = heatGrad;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y, 50*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // 阴影（根据货物量变大）
+  const totalCargo = resources.wood + resources.meat + resources.gold;
+  const cargoScale = Math.min(1 + totalCargo / 500, 1.6);
+  ctx.beginPath();
+  ctx.ellipse(p.x + 10*z, p.y + 5*z, 22*z * cargoScale, 8*z * cargoScale, 0.2, 0, Math.PI*2);
+  ctx.fillStyle = 'rgba(0,0,0,0.15)';
+  ctx.fill();
+
+  // 烟雾粒子
+  player.smokeParticles.forEach(s => {
+    const sp = worldToScreen(s.x, s.y);
+    ctx.beginPath();
+    ctx.arc(sp.x, sp.y, s.size * z, 0, Math.PI*2);
+    ctx.fillStyle = `rgba(80,80,80,${s.opacity})`;
+    ctx.fill();
+  });
+
+  // ============= 火炉车身 =============
+  const vLv = vehicleUpgrade.level;
+  const carW = (30 + (vLv - 1) * 4)*z, carH = (38 + (vLv - 1) * 5)*z;
+  const wobble = player.isMoving ? Math.sin(player.cargoAnim) * 1.5*z : 0;
+
+  // 车轮 - 升级后更大更酷
+  const wheelR = (5 + (vLv - 1) * 1.5)*z;
+  ctx.fillStyle = vLv >= 2 ? '#444' : '#555';
+  ctx.beginPath();
+  ctx.ellipse(p.x - 13*z, p.y + 2*z, wheelR, wheelR * 0.6, 0, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.ellipse(p.x + 13*z, p.y + 2*z, wheelR, wheelR * 0.6, 0, 0, Math.PI*2);
+  ctx.fill();
+  // 轮圈 - 升级后金色
+  if (vLv >= 2) {
+    ctx.strokeStyle = '#FFD700';
+    ctx.lineWidth = 1.2*z;
+    ctx.beginPath();
+    ctx.ellipse(p.x - 13*z, p.y + 2*z, wheelR * 0.8, wheelR * 0.48, 0, 0, Math.PI*2);
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.ellipse(p.x + 13*z, p.y + 2*z, wheelR * 0.8, wheelR * 0.48, 0, 0, Math.PI*2);
+    ctx.stroke();
+  }
+  // 车轮辐条
+  ctx.strokeStyle = vLv >= 2 ? '#FFD700' : '#777';
+  ctx.lineWidth = 1*z;
+  const wheelAngle = player.cargoAnim * 2;
+  for (let w = 0; w < 2; w++) {
+    const wx = p.x + (w === 0 ? -13 : 13)*z;
+    const wy = p.y + 2*z;
+    for (let i = 0; i < 3; i++) {
+      const a = wheelAngle + i * Math.PI * 2 / 3;
+      ctx.beginPath();
+      ctx.moveTo(wx, wy);
+      ctx.lineTo(wx + Math.cos(a) * (wheelR * 0.8), wy + Math.sin(a) * (wheelR * 0.48));
+      ctx.stroke();
+    }
+  }
+
+  // 冰挡板 (底盘) - 升级后更宽更酷
+  const plateW = (34 + (vLv - 1) * 6)*z;
+  ctx.fillStyle = vLv >= 3 ? '#3388cc' : vLv >= 2 ? '#44aadd' : '#55bbdd';
+  ctx.fillRect(p.x - plateW/2, p.y - 2*z, plateW, 4*z);
+  if (vLv >= 2) {
+    // 底盘金属边
+    ctx.strokeStyle = '#FFD700';
+    ctx.lineWidth = 1*z;
+    ctx.strokeRect(p.x - plateW/2, p.y - 2*z, plateW, 4*z);
+  }
+
+  // 车身主体 - 升级后不同涂装
+  let bodyGrad;
+  if (vLv >= 3) {
+    // 豪华版 - 深蓝金色
+    bodyGrad = ctx.createLinearGradient(p.x - carW/2, 0, p.x + carW/2, 0);
+    bodyGrad.addColorStop(0, '#2a4a7a');
+    bodyGrad.addColorStop(0.3, '#3a6aaa');
+    bodyGrad.addColorStop(0.7, '#2a5a9a');
+    bodyGrad.addColorStop(1, '#1a3a6a');
+  } else if (vLv >= 2) {
+    // 强化版 - 铁灰色
+    bodyGrad = ctx.createLinearGradient(p.x - carW/2, 0, p.x + carW/2, 0);
+    bodyGrad.addColorStop(0, '#6a6a70');
+    bodyGrad.addColorStop(0.3, '#8a8a90');
+    bodyGrad.addColorStop(0.7, '#7a7a80');
+    bodyGrad.addColorStop(1, '#5a5a60');
+  } else {
+    bodyGrad = ctx.createLinearGradient(p.x - carW/2, 0, p.x + carW/2, 0);
+    bodyGrad.addColorStop(0, '#a08050');
+    bodyGrad.addColorStop(0.3, '#c0a070');
+    bodyGrad.addColorStop(0.7, '#b09060');
+    bodyGrad.addColorStop(1, '#907040');
+  }
+  ctx.fillStyle = bodyGrad;
+  ctx.fillRect(p.x - carW/2, p.y - carH * 0.55, carW, carH * 0.55);
+
+  // 车身边框
+  ctx.strokeStyle = vLv >= 3 ? '#FFD700' : vLv >= 2 ? '#aaa' : '#6a4a28';
+  ctx.lineWidth = (1.5 + (vLv - 1) * 0.5)*z;
+  ctx.strokeRect(p.x - carW/2, p.y - carH * 0.55, carW, carH * 0.55);
+
+  // 升级装甲板（Lv2+）
+  if (vLv >= 2) {
+    ctx.fillStyle = 'rgba(150,150,160,0.4)';
+    ctx.fillRect(p.x - carW/2 - 2*z, p.y - carH * 0.45, 5*z, carH * 0.35);
+    ctx.fillRect(p.x + carW/2 - 3*z, p.y - carH * 0.45, 5*z, carH * 0.35);
+    // 铆钉
+    ctx.fillStyle = '#ccc';
+    for (let i = 0; i < 3; i++) {
+      const ry = p.y - carH * 0.4 + i * 8*z;
+      ctx.beginPath();
+      ctx.arc(p.x - carW/2 + 0.5*z, ry, 1.2*z, 0, Math.PI*2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(p.x + carW/2 - 0.5*z, ry, 1.2*z, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  // 升级徽章（Lv3）
+  if (vLv >= 3) {
+    const badgeX = p.x;
+    const badgeY = p.y - carH * 0.35;
+    // 金色盾牌
+    ctx.fillStyle = '#FFD700';
+    ctx.beginPath();
+    ctx.moveTo(badgeX, badgeY - 6*z);
+    ctx.lineTo(badgeX - 5*z, badgeY - 3*z);
+    ctx.lineTo(badgeX - 4*z, badgeY + 3*z);
+    ctx.lineTo(badgeX, badgeY + 6*z);
+    ctx.lineTo(badgeX + 4*z, badgeY + 3*z);
+    ctx.lineTo(badgeX + 5*z, badgeY - 3*z);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#FF4500';
+    ctx.font = `bold ${6*z}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.fillText('★', badgeX, badgeY + 2*z);
+  }
+
+  // ============= 车身资源堆叠 =============
+  drawCarCargo(p.x, p.y, z, carW, carH, wobble);
+
+  // 顶棚 - 升级后更酷
+  const roofColor = vLv >= 3 ? '#2266aa' : vLv >= 2 ? '#336699' : '#4499cc';
+  ctx.fillStyle = roofColor;
+  const roofY = p.y - carH * 0.55 - getCargoHeight(z) - 2*z;
+  ctx.fillRect(p.x - carW/2 - 3*z, roofY, carW + 6*z, 6*z);
+  // 顶棚反光
+  ctx.fillStyle = 'rgba(255,255,255,0.2)';
+  ctx.fillRect(p.x - carW/2 - 3*z, roofY, carW + 6*z, 2*z);
+  // 升级后顶棚金色边
+  if (vLv >= 2) {
+    ctx.strokeStyle = '#FFD700';
+    ctx.lineWidth = 1*z;
+    ctx.strokeRect(p.x - carW/2 - 3*z, roofY, carW + 6*z, 6*z);
+  }
+
+  // 烟囱 - 升级后更大
+  const chimneyW = (8 + (vLv - 1) * 2)*z;
+  const chimneyH = (14 + (vLv - 1) * 4)*z;
+  const chimneyY = roofY;
+  ctx.fillStyle = vLv >= 3 ? '#555' : '#777';
+  ctx.fillRect(p.x - chimneyW/2, chimneyY - chimneyH, chimneyW, chimneyH);
+  ctx.fillStyle = vLv >= 3 ? '#777' : '#999';
+  ctx.beginPath();
+  ctx.arc(p.x, chimneyY - chimneyH, (chimneyW/2 + 1*z), 0, Math.PI*2);
+  ctx.fill();
+  // 升级后烟囱带金圈
+  if (vLv >= 2) {
+    ctx.strokeStyle = '#FFD700';
+    ctx.lineWidth = 1*z;
+    ctx.beginPath();
+    ctx.ellipse(p.x, chimneyY - chimneyH * 0.5, chimneyW/2 + 1*z, 2*z, 0, 0, Math.PI*2);
+    ctx.stroke();
+  }
+
+  // 火焰（在车厢底部）- 升级后更大更旺
+  const fireSize = (7 + (vLv - 1) * 3)*z;
+  const fireFlicker = Math.sin(player.firePhase) * 3;
+  ctx.fillStyle = `rgba(255,${150 + fireFlicker * 10},30,0.9)`;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y - 6*z, fireSize + fireFlicker * z, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillStyle = `rgba(255,200,50,0.7)`;
+  ctx.beginPath();
+  ctx.arc(p.x, p.y - 8*z, fireSize * 0.6, 0, Math.PI*2);
+  ctx.fill();
+  // 升级后额外火焰粒子
+  if (vLv >= 2) {
+    for (let i = 0; i < vLv; i++) {
+      const sparkX = p.x + Math.sin(game.time * 8 + i * 2) * 8*z;
+      const sparkY = p.y - 10*z - Math.abs(Math.sin(game.time * 6 + i * 1.5)) * 8*z;
+      ctx.fillStyle = `rgba(255,${180 + i * 30},0,${0.6 - i * 0.15})`;
+      ctx.beginPath();
+      ctx.arc(sparkX, sparkY, (2 - i * 0.3)*z, 0, Math.PI*2);
+      ctx.fill();
+    }
+  }
+
+  // 弓箭手小人（站在顶棚上）- 升级后穿更好的衣服
+  ctx.fillStyle = vLv >= 3 ? '#FFD700' : vLv >= 2 ? '#66ccee' : '#44bbee';
+  ctx.beginPath();
+  ctx.arc(p.x, roofY - 8*z, 5*z, 0, Math.PI*2);
+  ctx.fill();
+  ctx.fillRect(p.x - 3*z, roofY - 3*z, 6*z, 6*z);
+  // 小人眼睛
+  ctx.fillStyle = '#fff';
+  ctx.beginPath();
+  ctx.arc(p.x - 2*z, roofY - 9*z, 1.2*z, 0, Math.PI*2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(p.x + 2*z, roofY - 9*z, 1.2*z, 0, Math.PI*2);
+  ctx.fill();
+
+  // 方向箭头
+  if (player.isMoving) {
+    const arrowCount = 6;
+    for (let i = 0; i < arrowCount; i++) {
+      const t = (i / arrowCount);
+      const ax = p.x + player.facing.x * (30 + i * 18) * z * 0.7;
+      const ay = p.y - 10*z + player.facing.y * (30 + i * 18) * z * 0.4;
+      const alpha = (1 - t) * 0.7;
+      const arrowSize = 4*z;
+
+      ctx.fillStyle = `rgba(80,180,255,${alpha})`;
+      ctx.beginPath();
+      const angle = Math.atan2(player.facing.y * 0.4, player.facing.x * 0.7);
+      ctx.moveTo(ax + Math.cos(angle) * arrowSize, ay + Math.sin(angle) * arrowSize);
+      ctx.lineTo(ax + Math.cos(angle + 2.5) * arrowSize * 0.6, ay + Math.sin(angle + 2.5) * arrowSize * 0.6);
+      ctx.lineTo(ax + Math.cos(angle - 2.5) * arrowSize * 0.6, ay + Math.sin(angle - 2.5) * arrowSize * 0.6);
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  // 选中圈
+  ctx.beginPath();
+  ctx.ellipse(p.x, p.y + 3*z, 15*z, 5*z, 0, 0, Math.PI*2);
+  ctx.strokeStyle = 'rgba(100,220,255,0.5)';
+  ctx.lineWidth = 2*z;
+  ctx.stroke();
+
+  // 血条（在最上方）
+  const barW = 38*z;
+  const barH = 5*z;
+  const barX = p.x - barW/2;
+  const barY = roofY - 20*z;
+  ctx.fillStyle = '#333';
+  ctx.fillRect(barX, barY, barW, barH);
+  const hpRatio = player.hp / player.maxHp;
+  ctx.fillStyle = hpRatio > 0.5 ? '#44cc44' : hpRatio > 0.25 ? '#cccc44' : '#cc4444';
+  ctx.fillRect(barX, barY, barW * hpRatio, barH);
+  ctx.strokeStyle = '#222';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(barX, barY, barW, barH);
+}
+
+// 计算车上货物堆叠高度
+function getCargoHeight(z) {
+  const woodLayers = Math.min(Math.ceil(resources.wood / 8), 18);  // 每8木材一层，最多18层
+  const meatLayers = Math.min(Math.ceil(resources.meat / 10), 12); // 每10肉一层，最多12层
+  const goldLayers = Math.min(Math.ceil(resources.gold / 20), 8);
+  return (woodLayers * 4.5 + meatLayers * 4.5 + goldLayers * 5) * z;
+}
+
+// 绘制车上的货物堆叠 - 超级夸张版
+function drawCarCargo(px, py, z, carW, carH, wobble) {
+  const baseY = py - carH * 0.55;  // 车厢顶部
+  const halfW = carW * 0.45;
+  let stackY = baseY;
+
+  // === 木头堆 (非常夸张) ===
+  const woodCount = Math.min(Math.ceil(resources.wood / 8), 18);
+  if (woodCount > 0) {
+    for (let layer = 0; layer < woodCount; layer++) {
+      const layerY = stackY - layer * 4.5*z;
+      // 越高越窄（金字塔形）
+      const widthRatio = 1 - layer * 0.025;
+      const logsInLayer = Math.max(2, Math.min(4 + Math.floor(layer * 0.3), 6));
+      const layerWobble = wobble * (1 + layer * 0.2);
+      const layerHalfW = halfW * widthRatio;
+      
+      for (let i = 0; i < logsInLayer; i++) {
+        const logX = px - layerHalfW + (i + 0.5) * (layerHalfW * 2 / logsInLayer) + layerWobble;
+        const logY = layerY - 2.5*z;
+        const logW = layerHalfW * 2 / logsInLayer * 0.88;
+        const logH = 4*z;
+        
+        // 木头原木 - 交替颜色
+        const shade = layer % 3;
+        ctx.fillStyle = shade === 0 ? '#8B6914' : shade === 1 ? '#9B7924' : '#7B5904';
+        ctx.fillRect(logX - logW/2, logY, logW, logH);
+        
+        // 树皮纹理
+        ctx.strokeStyle = 'rgba(90,50,10,0.3)';
+        ctx.lineWidth = 0.5*z;
+        ctx.beginPath();
+        ctx.moveTo(logX - logW/2 + 2*z, logY + logH*0.3);
+        ctx.lineTo(logX + logW/2 - 2*z, logY + logH*0.3);
+        ctx.stroke();
+        
+        // 年轮（截面）- 更清晰
+        ctx.fillStyle = '#B09934';
+        ctx.beginPath();
+        ctx.ellipse(logX + logW/2, logY + logH/2, 2*z, logH/2, 0, 0, Math.PI*2);
+        ctx.fill();
+        ctx.fillStyle = '#705910';
+        ctx.beginPath();
+        ctx.arc(logX + logW/2, logY + logH/2, 1*z, 0, Math.PI*2);
+        ctx.fill();
+        // 年轮环
+        ctx.strokeStyle = 'rgba(100,70,20,0.4)';
+        ctx.lineWidth = 0.4*z;
+        ctx.beginPath();
+        ctx.ellipse(logX + logW/2, logY + logH/2, 1.5*z, logH*0.35, 0, 0, Math.PI*2);
+        ctx.stroke();
+      }
+    }
+    stackY -= woodCount * 4.5*z;
+    
+    // 木头数量标签 - 更大更显眼
+    if (resources.wood > 0) {
+      // 标签背景
+      const labelX = px + halfW + 14*z;
+      const labelY = baseY - woodCount * 2.2*z;
+      ctx.fillStyle = 'rgba(60,40,10,0.75)';
+      roundRect(ctx, labelX - 16*z, labelY - 8*z, 32*z, 14*z, 3*z);
+      ctx.fill();
+      ctx.fillStyle = '#FFE0A0';
+      ctx.font = `bold ${10*z}px Arial`;
+      ctx.textAlign = 'center';
+      ctx.fillText(`🪵${Math.floor(resources.wood)}`, labelX, labelY + 3*z);
+    }
+  }
+
+  // === 肉块堆 (更大更红) ===
+  const meatCount = Math.min(Math.ceil(resources.meat / 10), 12);
+  if (meatCount > 0) {
+    for (let layer = 0; layer < meatCount; layer++) {
+      const layerY = stackY - layer * 4.5*z;
+      const meatInLayer = Math.max(2, Math.min(3 + Math.floor(layer * 0.3), 5));
+      const layerWobble = wobble * (1 + (woodCount + layer) * 0.18);
+      const widthRatio = 1 - layer * 0.03;
+      
+      for (let i = 0; i < meatInLayer; i++) {
+        const mx = px - halfW * 0.75 * widthRatio + (i + 0.5) * (halfW * 1.5 * widthRatio / meatInLayer) + layerWobble;
+        const my = layerY - 2.5*z;
+        const meatW = halfW * 1.5 * widthRatio / meatInLayer * 0.85;
+        
+        // 肉块（红色大块，更肥美）
+        const meatShade = layer % 3;
+        ctx.fillStyle = meatShade === 0 ? '#cc3333' : meatShade === 1 ? '#dd4444' : '#bb2222';
+        ctx.beginPath();
+        ctx.ellipse(mx, my, meatW / 2, 2.5*z, 0.15 * (i - 1), 0, Math.PI*2);
+        ctx.fill();
+        
+        // 肥肉白色条纹
+        ctx.fillStyle = 'rgba(255,210,210,0.6)';
+        ctx.beginPath();
+        ctx.ellipse(mx - 0.5*z, my - 0.8*z, meatW * 0.3, 1.2*z, 0.1*i, 0, Math.PI*2);
+        ctx.fill();
+        
+        // 骨头（偶尔露出）
+        if ((layer + i) % 4 === 0) {
+          ctx.fillStyle = '#F5F0E0';
+          ctx.beginPath();
+          ctx.ellipse(mx + meatW*0.3, my, 1.5*z, 3*z, 0.5, 0, Math.PI*2);
+          ctx.fill();
+        }
+      }
+    }
+    stackY -= meatCount * 4.5*z;
+    
+    // 肉数量标签
+    if (resources.meat > 0) {
+      const labelX = px + halfW + 14*z;
+      const labelY = baseY - woodCount * 4.5*z - meatCount * 2.2*z;
+      ctx.fillStyle = 'rgba(80,20,20,0.75)';
+      roundRect(ctx, labelX - 16*z, labelY - 8*z, 32*z, 14*z, 3*z);
+      ctx.fill();
+      ctx.fillStyle = '#FFB0B0';
+      ctx.font = `bold ${10*z}px Arial`;
+      ctx.textAlign = 'center';
+      ctx.fillText(`🥩${Math.floor(resources.meat)}`, labelX, labelY + 3*z);
+    }
+  }
+
+  // === 金币袋 (更大更闪) ===
+  const goldCount = Math.min(Math.ceil(resources.gold / 20), 8);
+  if (goldCount > 0) {
+    for (let layer = 0; layer < goldCount; layer++) {
+      const layerY = stackY - layer * 5*z;
+      const bagsInLayer = Math.max(1, Math.min(2 + Math.floor(layer * 0.3), 3));
+      const layerWobble = wobble * (1 + (woodCount + meatCount + layer) * 0.18);
+      
+      for (let i = 0; i < bagsInLayer; i++) {
+        const bx = px - halfW * 0.5 + (i + 0.5) * (halfW / bagsInLayer) + layerWobble;
+        const by = layerY - 3.5*z;
+        const bagR = halfW * 0.35 / bagsInLayer + 3*z;
+        
+        // 金币袋 - 更大更饱满
+        ctx.fillStyle = '#DAA520';
+        ctx.beginPath();
+        ctx.ellipse(bx, by, bagR, 3.5*z, 0, 0, Math.PI*2);
+        ctx.fill();
+        // 高光
+        ctx.fillStyle = 'rgba(255,230,100,0.4)';
+        ctx.beginPath();
+        ctx.ellipse(bx - 1*z, by - 1*z, bagR * 0.5, 2*z, 0, 0, Math.PI*2);
+        ctx.fill();
+        // 袋口绳子
+        ctx.strokeStyle = '#8B6914';
+        ctx.lineWidth = 1.2*z;
+        ctx.beginPath();
+        ctx.moveTo(bx - 3*z, by - 3*z);
+        ctx.lineTo(bx, by - 5*z);
+        ctx.lineTo(bx + 3*z, by - 3*z);
+        ctx.stroke();
+        // 金币符号（更大）
+        ctx.fillStyle = '#FFD700';
+        ctx.font = `bold ${6*z}px Arial`;
+        ctx.textAlign = 'center';
+        ctx.fillText('$', bx, by + 2*z);
+        
+        // 偶尔有金币散落
+        if ((layer + i) % 3 === 0) {
+          ctx.fillStyle = '#FFD700';
+          ctx.beginPath();
+          ctx.arc(bx + bagR * 0.8, by + 1*z, 2*z, 0, Math.PI*2);
+          ctx.fill();
+          ctx.strokeStyle = '#CC8800';
+          ctx.lineWidth = 0.5*z;
+          ctx.stroke();
+        }
+      }
+    }
+    stackY -= goldCount * 5*z;
+    
+    // 金币数量标签
+    if (resources.gold > 0) {
+      const labelX = px + halfW + 14*z;
+      const labelY = baseY - woodCount * 4.5*z - meatCount * 4.5*z - goldCount * 2.5*z;
+      ctx.fillStyle = 'rgba(80,60,0,0.75)';
+      roundRect(ctx, labelX - 16*z, labelY - 8*z, 32*z, 14*z, 3*z);
+      ctx.fill();
+      ctx.fillStyle = '#FFE070';
+      ctx.font = `bold ${10*z}px Arial`;
+      ctx.textAlign = 'center';
+      ctx.fillText(`💰${Math.floor(resources.gold)}`, labelX, labelY + 3*z);
+    }
+  }
+  
+  // === 溢出效果：资源太多时，顶部闪光 ===
+  const totalLayers = woodCount + meatCount + goldCount;
+  if (totalLayers > 15) {
+    const sparklePhase = game.time * 4;
+    const sparkleAlpha = (Math.sin(sparklePhase) * 0.3 + 0.3);
+    ctx.fillStyle = `rgba(255,255,200,${sparkleAlpha})`;
+    ctx.beginPath();
+    ctx.arc(px + wobble * 0.5, stackY - 3*z, 4*z, 0, Math.PI*2);
+    ctx.fill();
+    // 光芒
+    ctx.strokeStyle = `rgba(255,220,100,${sparkleAlpha * 0.6})`;
+    ctx.lineWidth = 1*z;
+    for (let i = 0; i < 4; i++) {
+      const a = sparklePhase * 0.5 + i * Math.PI / 2;
+      ctx.beginPath();
+      ctx.moveTo(px + Math.cos(a) * 2*z + wobble*0.5, stackY - 3*z + Math.sin(a) * 2*z);
+      ctx.lineTo(px + Math.cos(a) * 7*z + wobble*0.5, stackY - 3*z + Math.sin(a) * 7*z);
+      ctx.stroke();
+    }
+  }
+}
+
+function drawArrows() {
+  worldObjects.arrows.forEach(a => {
+    const p = worldToScreen(a.x, a.y);
+    const z = game.camera.zoom;
+    const isTower = a.fromTower;
+    const isHeavy = a.isHeavy;
+
+    // 轨迹
+    if (a.trail.length > 1) {
+      const trailWidth = isTower ? (isHeavy ? 4 : 3) : 2;
+      const trailColor = isTower ?
+        (isHeavy ? 'rgba(255,100,80,0.7)' : 'rgba(80,180,255,0.6)') :
+        'rgba(200,220,255,0.5)';
+
+      // 外发光轨迹（箭塔专属）
+      if (isTower) {
+        ctx.beginPath();
+        for (let i = 0; i < a.trail.length; i++) {
+          const tp = worldToScreen(a.trail[i].x, a.trail[i].y);
+          if (i === 0) ctx.moveTo(tp.x, tp.y);
+          else ctx.lineTo(tp.x, tp.y);
+        }
+        ctx.lineTo(p.x, p.y);
+        ctx.strokeStyle = isHeavy ? 'rgba(255,60,30,0.25)' : 'rgba(60,150,255,0.2)';
+        ctx.lineWidth = (trailWidth + 4)*z;
+        ctx.stroke();
+      }
+
+      // 主轨迹
+      ctx.beginPath();
+      for (let i = 0; i < a.trail.length; i++) {
+        const tp = worldToScreen(a.trail[i].x, a.trail[i].y);
+        if (i === 0) ctx.moveTo(tp.x, tp.y);
+        else ctx.lineTo(tp.x, tp.y);
+      }
+      ctx.lineTo(p.x, p.y);
+      ctx.strokeStyle = trailColor;
+      ctx.lineWidth = trailWidth*z;
+      ctx.stroke();
+    }
+
+    // 箭头
+    if (isTower) {
+      // 箭塔箭矢 - 更大，有光晕
+      const arrowSize = isHeavy ? 6 : 4.5;
+      // 外发光
+      const glowR = (arrowSize + 4)*z;
+      const glowGrad = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, glowR);
+      glowGrad.addColorStop(0, isHeavy ? 'rgba(255,100,50,0.5)' : 'rgba(80,180,255,0.4)');
+      glowGrad.addColorStop(1, 'rgba(0,0,0,0)');
+      ctx.fillStyle = glowGrad;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, glowR, 0, Math.PI*2);
+      ctx.fill();
+
+      // 箭矢本体
+      ctx.fillStyle = isHeavy ? '#ff6633' : '#66ccff';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, arrowSize*z, 0, Math.PI*2);
+      ctx.fill();
+
+      // 内核白点
+      ctx.fillStyle = isHeavy ? '#ffcc88' : '#cceeFF';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, (arrowSize * 0.4)*z, 0, Math.PI*2);
+      ctx.fill();
+
+      // 箭尾火花（运动中）
+      const angle = Math.atan2(a.vy, a.vx);
+      for (let i = 0; i < 3; i++) {
+        const sparkAngle = angle + Math.PI + rand(-0.5, 0.5);
+        const sparkDist = rand(3, 8)*z;
+        const sx = p.x + Math.cos(sparkAngle) * sparkDist;
+        const sy = p.y + Math.sin(sparkAngle) * sparkDist * 0.6;
+        ctx.fillStyle = isHeavy ? `rgba(255,${150+i*30},30,${0.6-i*0.15})` : `rgba(100,${200+i*20},255,${0.5-i*0.12})`;
+        ctx.beginPath();
+        ctx.arc(sx, sy, (1.5 - i*0.3)*z, 0, Math.PI*2);
+        ctx.fill();
+      }
+    } else {
+      // 普通箭矢
+      ctx.fillStyle = '#ccddef';
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 3*z, 0, Math.PI*2);
+      ctx.fill();
+    }
+  });
+
+  // 绘制击中闪光
+  const z = game.camera.zoom;
+  for (let i = hitFlashes.length - 1; i >= 0; i--) {
+    const f = hitFlashes[i];
+    f.age += game.dt;
+    if (f.age >= f.lifetime) {
+      hitFlashes.splice(i, 1);
+      continue;
+    }
+    const progress = f.age / f.lifetime;
+    const fp = worldToScreen(f.x, f.y);
+    const alpha = 1 - progress;
+    const size = f.size * z * (0.5 + progress * 1.5);
+
+    // 爆发光环
+    ctx.beginPath();
+    ctx.arc(fp.x, fp.y, size, 0, Math.PI*2);
+    const flashGrad = ctx.createRadialGradient(fp.x, fp.y, 0, fp.x, fp.y, size);
+    flashGrad.addColorStop(0, `rgba(255,220,100,${alpha * 0.6})`);
+    flashGrad.addColorStop(0.5, `rgba(100,180,255,${alpha * 0.3})`);
+    flashGrad.addColorStop(1, `rgba(100,180,255,0)`);
+    ctx.fillStyle = flashGrad;
+    ctx.fill();
+
+    // 十字闪光
+    ctx.strokeStyle = `rgba(255,255,200,${alpha * 0.7})`;
+    ctx.lineWidth = 2*z * (1 - progress);
+    const crossSize = size * 1.2;
+    ctx.beginPath();
+    ctx.moveTo(fp.x - crossSize, fp.y);
+    ctx.lineTo(fp.x + crossSize, fp.y);
+    ctx.moveTo(fp.x, fp.y - crossSize);
+    ctx.lineTo(fp.x, fp.y + crossSize);
+    ctx.stroke();
+  }
+}
+
+function drawDamageNumbers() {
+  worldObjects.damageNumbers.forEach(d => {
+    const p = worldToScreen(d.x, d.y);
+    const z = game.camera.zoom;
+    const alpha = 1 - d.age / d.lifetime;
+    const scale = 1 + d.age * 0.5;
+
+    ctx.globalAlpha = alpha;
+    ctx.font = `bold ${Math.floor(14 * scale * z)}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    ctx.strokeText(`-${d.value}`, p.x, p.y);
+    ctx.fillStyle = d.color;
+    ctx.fillText(`-${d.value}`, p.x, p.y);
+    ctx.globalAlpha = 1;
+  });
+}
+
+function drawFloatingTexts() {
+  worldObjects.floatingTexts.forEach(f => {
+    const p = worldToScreen(f.x, f.y);
+    const z = game.camera.zoom;
+    const alpha = 1 - f.age / f.lifetime;
+
+    ctx.globalAlpha = alpha;
+    ctx.font = `bold ${Math.floor(12 * z)}px Arial`;
+    ctx.textAlign = 'center';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    ctx.strokeText(f.text, p.x, p.y);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.text, p.x, p.y);
+    ctx.globalAlpha = 1;
+  });
+}
+
+// --- UI ---
+function drawUI() {
+  const z = Math.min(canvas.width / 1280, canvas.height / 720);
+  const pad = 12 * z;
+
+  // 左上角 Logo
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  roundRect(ctx, pad, pad, 120*z, 35*z, 6*z);
+  ctx.fill();
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `bold ${14*z}px Arial`;
+  ctx.textAlign = 'left';
+  ctx.fillText('寒霜启示录', pad + 8*z, pad + 23*z);
+
+  // 右上角资源条
+  const resBarW = 120*z;
+  const resBarH = 28*z;
+  const resX = canvas.width - resBarW - pad;
+  let resY = pad;
+
+  // 木材
+  drawResourceBar(resX, resY, resBarW, resBarH, '🪵', resources.wood, '#8B7355', z);
+  resY += resBarH + 5*z;
+  // 肉类
+  drawResourceBar(resX, resY, resBarW, resBarH, '🥩', resources.meat, '#cc5555', z);
+  resY += resBarH + 5*z;
+  // 金币
+  drawResourceBar(resX, resY, resBarW, resBarH, '💰', resources.gold, '#ccaa00', z);
+
+  // 底部提示
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.font = `${11*z}px Arial`;
+  ctx.textAlign = 'center';
+  if (!joystick.visible) {
+    ctx.fillText('🕹️移动靠近树木/矿石自动采集 | 靠近营地自动建造升级 | WASD/摇杆移动', canvas.width/2, canvas.height - 15*z);
+  }
+
+  // === 营地血条（世界坐标渲染，营地上方） ===
+  const campScreenPos = worldToScreen(camp.x, camp.y - camp.fenceSize);
+  const campZ = game.camera.zoom;
+  const campBarW = 80 * campZ;
+  const campBarH = 8 * campZ;
+  const campBarX = campScreenPos.x - campBarW / 2;
+  const campBarY = campScreenPos.y - 35 * campZ;
+  // 背景
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.fillRect(campBarX - 2, campBarY - 2, campBarW + 4, campBarH + 4);
+  // 血量
+  const campHpRatio = camp.hp / camp.maxHp;
+  ctx.fillStyle = campHpRatio > 0.6 ? '#44cc44' : campHpRatio > 0.3 ? '#cccc44' : '#cc4444';
+  ctx.fillRect(campBarX, campBarY, campBarW * campHpRatio, campBarH);
+  // 文字
+  ctx.fillStyle = '#fff';
+  ctx.font = `bold ${6*campZ}px Arial`;
+  ctx.textAlign = 'center';
+  ctx.fillText(`🏰 营地 ${Math.ceil(camp.hp)}/${camp.maxHp}`, campScreenPos.x, campBarY + campBarH - 1);
+  // 低血量警告
+  if (campHpRatio < 0.4) {
+    const pulse = Math.sin(game.time * 5) * 0.4 + 0.4;
+    ctx.strokeStyle = `rgba(255,50,50,${pulse})`;
+    ctx.lineWidth = 2;
+    ctx.strokeRect(campBarX - 3, campBarY - 3, campBarW + 6, campBarH + 6);
+  }
+
+  // 自动回血（速度受医疗站加成）
+  if (camp.hp < camp.maxHp) {
+    camp.hp = Math.min(camp.hp + camp.healRate * game.dt, camp.maxHp);
+  }
+
+  // 小地图
+  drawMinimap(z);
+}
+
+function drawResourceBar(x, y, w, h, icon, value, color, z) {
+  // 背景
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  roundRect(ctx, x, y, w, h, 5*z);
+  ctx.fill();
+
+  // 图标
+  ctx.font = `${16*z}px Arial`;
+  ctx.textAlign = 'left';
+  ctx.fillText(icon, x + 5*z, y + h - 6*z);
+
+  // 数值
+  ctx.fillStyle = '#ffffff';
+  ctx.font = `bold ${14*z}px Arial`;
+  ctx.textAlign = 'right';
+  ctx.fillText(Math.floor(value).toLocaleString(), x + w - 8*z, y + h - 8*z);
+}
+
+function drawMinimap(z) {
+  const mapSize = 80 * z;
+  const mx = canvas.width - mapSize - 12*z;
+  const my = canvas.height - mapSize - 40*z;
+
+  ctx.fillStyle = 'rgba(0,0,0,0.4)';
+  ctx.fillRect(mx, my, mapSize, mapSize);
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 1;
+  ctx.strokeRect(mx, my, mapSize, mapSize);
+
+  const scale = mapSize / 1600;
+  const cx = mx + mapSize/2;
+  const cy = my + mapSize/2;
+
+  // 营地
+  ctx.fillStyle = '#b8956a';
+  ctx.fillRect(cx - 8*z, cy - 8*z, 16*z, 16*z);
+
+  // 树木
+  ctx.fillStyle = '#2d8a4e';
+  worldObjects.trees.forEach(t => {
+    if (t.hp > 0) {
+      ctx.fillRect(cx + t.x * scale - 1, cy + t.y * scale - 1, 2, 2);
+    }
+  });
+
+  // 敌人
+  ctx.fillStyle = '#ff4444';
+  worldObjects.enemies.forEach(e => {
+    if (e.state !== 'dead') {
+      ctx.beginPath();
+      ctx.arc(cx + e.x * scale, cy + e.y * scale, 2, 0, Math.PI*2);
+      ctx.fill();
+    }
+  });
+
+  // AI 营地
+  aiCamps.forEach(ac => {
+    ctx.fillStyle = ac.destroyed ? '#555' : ac.color;
+    ctx.fillRect(cx + ac.x * scale - 4, cy + ac.y * scale - 4, 8, 8);
+    if (!ac.destroyed) {
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth = 0.5;
+      ctx.strokeRect(cx + ac.x * scale - 4, cy + ac.y * scale - 4, 8, 8);
+      // AI NPC
+      ac.npcs.forEach(npc => {
+        if (npc.state !== 'dead') {
+          ctx.fillStyle = ac.color;
+          ctx.beginPath();
+          ctx.arc(cx + npc.x * scale, cy + npc.y * scale, 1.5, 0, Math.PI*2);
+          ctx.fill();
+        }
+      });
+    }
+  });
+
+  // 玩家
+  ctx.fillStyle = '#44ccff';
+  ctx.beginPath();
+  ctx.arc(cx + player.x * scale, cy + player.y * scale, 3, 0, Math.PI*2);
+  ctx.fill();
+}
+
+function drawJoystick() {
+  if (!joystick.visible) return;
+
+  const outerR = joystick.outerRadius;
+  const innerR = joystick.radius * 0.5;
+
+  // 外圈
+  ctx.beginPath();
+  ctx.arc(joystick.baseX, joystick.baseY, outerR, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,0.15)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.3)';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  // 内圈 (摇杆球)
+  let dx = joystick.tipX - joystick.baseX;
+  let dy = joystick.tipY - joystick.baseY;
+  let d = Math.sqrt(dx*dx + dy*dy);
+  let tipX = joystick.tipX;
+  let tipY = joystick.tipY;
+  if (d > outerR) {
+    tipX = joystick.baseX + (dx/d) * outerR;
+    tipY = joystick.baseY + (dy/d) * outerR;
+  }
+
+  ctx.beginPath();
+  ctx.arc(tipX, tipY, innerR, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(255,255,255,0.5)';
+  ctx.fill();
+}
+
+function roundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+// ============================================================
+// 游戏循环
+// ============================================================
+initCamp();
+initWorld();
+initAICamps();
+
+let lastTime = performance.now();
+function gameLoop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+
+  update(dt);
+  draw();
+
+  requestAnimationFrame(gameLoop);
+}
+
+requestAnimationFrame(gameLoop);
+</script>
+</body>
+</html>

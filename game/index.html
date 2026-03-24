@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="utf-8">
+    <title>冰雪家园 · 休闲采集建造</title>
+    <meta name="viewport" content="width=device-width,user-scalable=no,initial-scale=1,minimum-scale=1,maximum-scale=1">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        html, body {
+            width: 100%; height: 100%;
+            overflow: hidden;
+            background: #1a1a2e;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        #gameCanvas {
+            display: block;
+            width: 100%; height: 100%;
+            cursor: default;
+        }
+        #loading {
+            position: fixed; top: 0; left: 0; right: 0; bottom: 0;
+            display: flex; flex-direction: column;
+            align-items: center; justify-content: center;
+            background: linear-gradient(135deg, #0f0c29 0%, #302b63 50%, #24243e 100%);
+            z-index: 100; transition: opacity 0.5s;
+        }
+        #loading h1 {
+            color: #e0e0ff; font-size: 28px; font-family: 'Microsoft YaHei', sans-serif;
+            text-shadow: 0 0 20px rgba(100,180,255,0.5);
+            margin-bottom: 20px;
+        }
+        #loading .subtitle {
+            color: #8899cc; font-size: 14px; font-family: 'Microsoft YaHei', sans-serif;
+            margin-bottom: 30px;
+        }
+        .loading-bar {
+            width: 200px; height: 6px;
+            background: rgba(255,255,255,0.1);
+            border-radius: 3px; overflow: hidden;
+        }
+        .loading-bar-inner {
+            width: 0%; height: 100%;
+            background: linear-gradient(90deg, #4fc3f7, #81d4fa);
+            border-radius: 3px;
+            transition: width 0.3s;
+        }
+        #startBtn {
+            display: none;
+            margin-top: 30px; padding: 14px 50px;
+            background: linear-gradient(135deg, #4fc3f7 0%, #29b6f6 100%);
+            color: #fff; border: none; border-radius: 30px;
+            font-size: 18px; font-family: 'Microsoft YaHei', sans-serif;
+            cursor: pointer; letter-spacing: 2px;
+            box-shadow: 0 4px 20px rgba(79,195,247,0.4);
+            transition: transform 0.2s;
+        }
+        #startBtn:hover { transform: scale(1.05); }
+        #startBtn:active { transform: scale(0.95); }
+    </style>
+</head>
+<body>
+    <div id="loading">
+        <h1>❄️ 冰雪家园</h1>
+        <p class="subtitle">外出采集 · 回家建造 · 守护家园</p>
+        <div class="loading-bar"><div class="loading-bar-inner" id="loadingBar"></div></div>
+        <button id="startBtn" onclick="startGame()">开 始 游 戏</button>
+    </div>
+    <canvas id="gameCanvas"></canvas>
+    <script src="sprites.js"></script>
+    <script src="game.js"></script>
+</body>
+</html>
