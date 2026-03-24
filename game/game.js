@@ -4,8 +4,8 @@
 
 const CONFIG = {
     MAP_WIDTH: 1600, MAP_HEIGHT: 1600, TILE_SIZE: 60, SNOW_PARTICLES: 100,
-    PLAYER_SPEED: 2.4, PLAYER_RADIUS: 18, PLAYER_HP: 150,
-    PLAYER_ATK: 25, PLAYER_ATK_RANGE: 180, PLAYER_ATK_CD: 0.55, // 攻击力和攻速降低
+    PLAYER_SPEED: 3.2, PLAYER_RADIUS: 18, PLAYER_HP: 150,
+    PLAYER_ATK: 40, PLAYER_ATK_RANGE: 180, PLAYER_ATK_CD: 0.3, // 射程适中
     WOOD_COUNT: 40, STONE_COUNT: 26, COAL_COUNT: 16, ANIMAL_COUNT: 18,
     ENEMY_COUNT: 18, ENEMY_SPEED: 1.0, ENEMY_HP: 45, ENEMY_ATK: 8, WOLF_RATIO: 0.65,
     ENEMY_DETECT_RANGE: 130, ENEMY_ATK_RANGE: 30,
@@ -110,7 +110,6 @@ let homeHitWarningText=''; // 家园受击大字警告
 let homeHitWarningTimer=0; // 家园受击警告持续时间
 let siegeWaveTotalEnemies=0; // 当前波次总敌人数
 let siegeWaveKilledEnemies=0; // 当前波次已击杀数
-let siegeWaveActive=false; // 当前是否有正式攻城波在进行中
 
 // === 敌方城邦系统 ===
 let enemyCamps=[]; // 敌方城邦营地
@@ -130,11 +129,6 @@ let buffSelectionActive=false;
 let buffOptions=[];
 let selectedBuff=null;
 let buffNotifyTimer=0;
-let buffAnimPhase='rolling'; // rolling -> settled -> display
-let buffAnimTimer=0;
-let buffAnimHighlight=0;
-let buffAnimWinIndex=0;
-let buffAnimApplied=false;
 const ALL_BUFFS = [
     { id:'atkUp',     name:'⚔️ 攻击强化',   desc:'攻击力+12',         apply:()=>{player.atk+=12;} },
     { id:'atkSpd',    name:'⚡ 攻速提升',   desc:'攻击CD-20%',       apply:()=>{CONFIG.PLAYER_ATK_CD*=0.8;} },
@@ -269,7 +263,7 @@ class SiegeEnemy {
         this.speed=CONFIG.SIEGE_ENEMY_SPEED + (isHardMode ? 0.15 + hardBonus*0.05 : 0);
         this.atk=CONFIG.SIEGE_ENEMY_ATK + Math.floor(wave*1.5) + (isHardMode ? hardBonus*2 : 0);
         this.playerAtk=4+Math.floor(wave*0.5) + (isHardMode ? hardBonus : 0);
-        this.dir=0;this.atkCd=0;this.homeAtkCd=0; // atkCd=攻击玩家CD, homeAtkCd=攻击家园CD
+        this.dir=0;this.atkCd=0;
         this.walkFrame=0;this.frameIndex=0;this.flash=0;
         this.facingRight=true;
         this.state='siege';
@@ -298,7 +292,6 @@ class SiegeEnemy {
     update(dt){
         if(this.flash>0)this.flash-=dt*4;
         if(this.atkCd>0)this.atkCd-=dt;
-        if(this.homeAtkCd>0)this.homeAtkCd-=dt;
         const distHome=dist(this,{x:CONFIG.HOME_X,y:CONFIG.HOME_Y});
         const dp=dist(this,player);
 
@@ -308,91 +301,91 @@ class SiegeEnemy {
             addFloatingText(player.x,player.y-30,`-${this.playerAtk}`,'#ff5555');
         }
 
-        // ★ 敌人只在营地外活动，绕围栏走到正门后在门口攻击 ★
+        // ★ 围栏碰撞 + 必须绕到正门逻辑（改进版） ★
         const homeR = CONFIG.HOME_RADIUS;
         const hx = CONFIG.HOME_X, hy = CONFIG.HOME_Y;
-        const fenceR = homeR + 20; // 围栏外侧安全距离（敌人贴着这个半径走）
+        const gateWidth = 70; // 大门宽度（加大，防卡）
 
-        const distGate = dist(this, {x:this.gateX, y:this.gateY});
+        // 检测是否在大门通道区域（营地正上方入口，扩大判定范围）
+        const isInGateZone = (px, py) => {
+            return Math.abs(px - hx) < gateWidth && py < hy - homeR + 60 && py > hy - homeR - 50;
+        };
 
-        if(!this.reachedGate){
-            // ===== 阶段1：走向正门 =====
-            const distToCenter = dist(this, {x:hx, y:hy});
+        if(!this.insideCamp){
+            if(!this.reachedGate){
+                // 阶段1：走向大门
+                const distToCenter = dist(this, {x:hx,y:hy});
 
-            if(distGate < 40){
-                // 已经到达正门附近
-                this.reachedGate = true;
-            } else if(distToCenter > fenceR + 10){
-                // 离围栏还比较远，直线朝大门走
-                this.dir = angle(this, {x:this.gateX, y:this.gateY});
-                let nx = this.x + Math.cos(this.dir) * this.speed;
-                let ny = this.y + Math.sin(this.dir) * this.speed;
-                // 检查移动后是否会进入围栏范围
-                const newDist = dist({x:nx,y:ny}, {x:hx,y:hy});
-                if(newDist < fenceR){
-                    // 会撞围栏，开始沿围栏滑行
+                // 如果已经在大门附近，直接标记到达
+                const distGate = dist(this, {x:this.gateX, y:this.gateY});
+                if(distGate < 50 || isInGateZone(this.x, this.y)){
+                    this.reachedGate = true;
+                } else if(distToCenter > homeR + 15){
+                    // 还在围栏外面较远处，直接朝大门走
+                    this.dir = angle(this, {x:this.gateX, y:this.gateY});
+                    let nx = this.x + Math.cos(this.dir) * this.speed;
+                    let ny = this.y + Math.sin(this.dir) * this.speed;
+                    // 走完后检查是否进了围栏（不在门口区域）
+                    const newDist = dist({x:nx,y:ny}, {x:hx,y:hy});
+                    if(newDist < homeR - 5 && !isInGateZone(nx, ny)){
+                        // 会撞到围栏，不移动到那里，改为沿围栏滑动
+                        const aToMe = Math.atan2(this.y - hy, this.x - hx);
+                        // 确保停在围栏外
+                        this.x = hx + Math.cos(aToMe) * (homeR + 15);
+                        this.y = hy + Math.sin(aToMe) * (homeR + 15);
+                        // 沿围栏切线滑动，选择更接近大门的方向
+                        const cwDir = aToMe - Math.PI/2;
+                        const ccwDir = aToMe + Math.PI/2;
+                        const posCW = {x: this.x + Math.cos(cwDir)*20, y: this.y + Math.sin(cwDir)*20};
+                        const posCCW = {x: this.x + Math.cos(ccwDir)*20, y: this.y + Math.sin(ccwDir)*20};
+                        const slideDir = dist(posCW, {x:this.gateX,y:this.gateY}) < dist(posCCW, {x:this.gateX,y:this.gateY}) ? cwDir : ccwDir;
+                        const sx = this.x + Math.cos(slideDir) * this.speed * 1.2;
+                        const sy = this.y + Math.sin(slideDir) * this.speed * 1.2;
+                        // 滑动后也确保不会进围栏
+                        if(dist({x:sx,y:sy},{x:hx,y:hy}) > homeR - 5 || isInGateZone(sx,sy)){
+                            this.x = sx; this.y = sy;
+                        }
+                    } else {
+                        this.x = nx; this.y = ny;
+                    }
+                } else {
+                    // 在围栏边缘附近，沿围栏滑向大门
                     const aToMe = Math.atan2(this.y - hy, this.x - hx);
-                    this.x = hx + Math.cos(aToMe) * fenceR;
-                    this.y = hy + Math.sin(aToMe) * fenceR;
-                    // 沿围栏切线滑动，选最近大门的方向
+                    // 保持在围栏外侧
+                    this.x = hx + Math.cos(aToMe) * (homeR + 15);
+                    this.y = hy + Math.sin(aToMe) * (homeR + 15);
+                    // 选择更接近大门的切线方向
                     const cwDir = aToMe - Math.PI/2;
                     const ccwDir = aToMe + Math.PI/2;
-                    const posCW = {x: this.x + Math.cos(cwDir)*30, y: this.y + Math.sin(cwDir)*30};
-                    const posCCW = {x: this.x + Math.cos(ccwDir)*30, y: this.y + Math.sin(ccwDir)*30};
+                    const posCW = {x: this.x + Math.cos(cwDir)*20, y: this.y + Math.sin(cwDir)*20};
+                    const posCCW = {x: this.x + Math.cos(ccwDir)*20, y: this.y + Math.sin(ccwDir)*20};
                     const slideDir = dist(posCW, {x:this.gateX,y:this.gateY}) < dist(posCCW, {x:this.gateX,y:this.gateY}) ? cwDir : ccwDir;
-                    const sx = this.x + Math.cos(slideDir) * this.speed;
-                    const sy = this.y + Math.sin(slideDir) * this.speed;
-                    // 滑行后保持在围栏外
-                    const slideDist = dist({x:sx,y:sy},{x:hx,y:hy});
-                    if(slideDist < fenceR){
-                        const aSlide = Math.atan2(sy - hy, sx - hx);
-                        this.x = hx + Math.cos(aSlide) * fenceR;
-                        this.y = hy + Math.sin(aSlide) * fenceR;
-                    } else {
-                        this.x = sx; this.y = sy;
-                    }
+                    this.x += Math.cos(slideDir) * this.speed * 1.2;
+                    this.y += Math.sin(slideDir) * this.speed * 1.2;
                     this.dir = slideDir;
-                } else {
-                    this.x = nx; this.y = ny;
                 }
             } else {
-                // 已经在围栏附近，沿围栏外侧绕行到正门
-                const aToMe = Math.atan2(this.y - hy, this.x - hx);
-                // 强制保持在围栏外侧
-                this.x = hx + Math.cos(aToMe) * fenceR;
-                this.y = hy + Math.sin(aToMe) * fenceR;
-                // 选择最短路径的切线方向绕向大门
-                const cwDir = aToMe - Math.PI/2;
-                const ccwDir = aToMe + Math.PI/2;
-                const posCW = {x: this.x + Math.cos(cwDir)*30, y: this.y + Math.sin(cwDir)*30};
-                const posCCW = {x: this.x + Math.cos(ccwDir)*30, y: this.y + Math.sin(ccwDir)*30};
-                const slideDir = dist(posCW, {x:this.gateX,y:this.gateY}) < dist(posCCW, {x:this.gateX,y:this.gateY}) ? cwDir : ccwDir;
-                this.x += Math.cos(slideDir) * this.speed;
-                this.y += Math.sin(slideDir) * this.speed;
-                // 滑行后再次校正到围栏外
-                const afterDist = dist(this, {x:hx,y:hy});
-                if(afterDist < fenceR){
-                    const aAfter = Math.atan2(this.y - hy, this.x - hx);
-                    this.x = hx + Math.cos(aAfter) * fenceR;
-                    this.y = hy + Math.sin(aAfter) * fenceR;
+                // 阶段2：穿过大门直奔营地中心
+                this.dir = angle(this, {x:hx, y:hy});
+                this.x += Math.cos(this.dir) * this.speed * 1.3; // 穿门加速
+                this.y += Math.sin(this.dir) * this.speed * 1.3;
+                // 进入营地范围
+                if(distHome < homeR - 10){
+                    this.insideCamp = true;
                 }
-                this.dir = slideDir;
             }
         } else {
-            // ===== 阶段2：到达正门，停在门口攻击家园 =====
-            // 保持在正门位置附近，不进入营地
-            if(distGate > 30){
-                // 如果被推离了门口，走回去
-                this.dir = angle(this, {x:this.gateX, y:this.gateY});
-                this.x += Math.cos(this.dir) * this.speed * 0.5;
-                this.y += Math.sin(this.dir) * this.speed * 0.5;
-            } else if(this.homeAtkCd<=0){
-                // 在门口攻击家园（使用独立CD，不被攻击玩家阻塞）
-                this.dir = angle(this, {x:hx, y:hy}); // 面朝营地中心
+            // 阶段3：已在营地内，冲向中心攻击
+            this.dir=angle(this,{x:this.targetX,y:this.targetY});
+            if(distHome>30){
+                this.x+=Math.cos(this.dir)*this.speed;
+                this.y+=Math.sin(this.dir)*this.speed;
+            } else if(this.atkCd<=0){
+                // 攻击家园
                 homeHp-=this.atk;
-                this.homeAtkCd=2;
-                addFloatingText(this.gateX+randRange(-20,20),this.gateY-20,`家园 -${this.atk}`,'#FF4444');
-                for(let i=0;i<5;i++)addParticle(this.gateX+randRange(-15,15),this.gateY+randRange(-15,15),'#FF6644',1,2);
+                this.atkCd=2;
+                addFloatingText(CONFIG.HOME_X+randRange(-30,30),CONFIG.HOME_Y-30,`家园 -${this.atk}`,'#FF4444');
+                for(let i=0;i<5;i++)addParticle(CONFIG.HOME_X+randRange(-20,20),CONFIG.HOME_Y+randRange(-20,20),'#FF6644',1,2);
                 // ★ 家园被打屏幕闪红 + 大字警告 ★
                 homeHitFlash=0.5;
                 const homeP=homeHp/homeMaxHp;
@@ -818,7 +811,7 @@ class Player {
         const len=Math.hypot(mx,my);this.moving=len>0.1;
         if(this.moving){mx/=len;my/=len;this.dir=Math.atan2(my,mx);
             if(Math.abs(mx)>Math.abs(my))this.facing=mx>0?'right':'left';else this.facing=my>0?'down':'up';
-            const spd=this.speed*0.775; // 营地内外统一移速
+            const spd=this.isHome ? this.speed*0.55 : this.speed; // 营地内慢走
             this.vx=mx*spd;this.vy=my*spd;
         }else{this.vx*=0.8;this.vy*=0.8;}
         this.x+=this.vx;this.y+=this.vy;
@@ -2953,9 +2946,8 @@ function update(dt){
         siegeEnemies[i].update(dt);
         if(siegeEnemies[i].hp<=0)siegeEnemies.splice(i,1);
     }
-    // 攻城波全灭 -> 只在正式攻城波时触发buff选择
-    if(hadSiegeEnemies && siegeEnemies.length===0 && siegeWave>0 && siegeWaveActive && !buffSelectionActive){
-        siegeWaveActive=false; // 重置标记
+    // 攻城波全灭 -> 触发buff选择
+    if(hadSiegeEnemies && siegeEnemies.length===0 && siegeWave>0 && !buffSelectionActive){
         triggerBuffSelection();
     }
 
@@ -3218,7 +3210,6 @@ function spawnSiegeWave(){
     }
     siegeWaveTotalEnemies=count;
     siegeWaveKilledEnemies=0;
-    siegeWaveActive=true; // 标记正式攻城波开始
 
     const waveLabel = siegeWave >= 3 ? `⚔️ 第${siegeWave}波强攻！(${count}只)🔥` : `⚔️ 第${siegeWave}波攻城！(${count}只)`;
     const waveColor = siegeWave >= 3 ? '#FF0000' : '#FF2222';
@@ -3267,215 +3258,72 @@ function handleTap(sx,sy){
 }
 
 function triggerBuffSelection(){
-    // ★ 守城奖励：3个候选，抽奖动画 ★
+    // ★ 守城奖励改为随机直接获得 ★
     const shuffled=[...ALL_BUFFS].sort(()=>Math.random()-0.5);
-    buffOptions = shuffled.slice(0, 3); // 取3个候选
-    const winIndex = randInt(0, 2); // 随机抽中第几个
-    selectedBuff = buffOptions[winIndex];
-    // 动画状态
+    const buff = shuffled[0]; // 随机选一个
+    buff.apply();
+    playerLevel++;
+    // 设置通知显示
     buffSelectionActive = true;
-    buffNotifyTimer = 5.0; // 总持续时间5秒
-    buffAnimPhase = 'rolling'; // rolling -> settled -> display
-    buffAnimTimer = 0; // 动画计时器
-    buffAnimHighlight = 0; // 当前高亮索引（滚动用）
-    buffAnimWinIndex = winIndex; // 最终选中的索引
-    buffAnimApplied = false; // 是否已应用buff
+    selectedBuff = buff;
+    buffNotifyTimer = 3.5; // 显示3.5秒
+    addFloatingText(player.x,player.y-60,`🎉 守城成功！获得 ${buff.name}`,'#FFD700');
+    for(let j=0;j<20;j++) addParticle(player.x+randRange(-30,30),player.y+randRange(-30,30),'#FFD700',1,3);
 }
 
 
 function drawBuffSelection(){
-    if(!buffSelectionActive || !buffOptions || buffOptions.length===0 || buffNotifyTimer <= 0) {
+    if(!buffSelectionActive || !selectedBuff || buffNotifyTimer <= 0) {
         if(buffSelectionActive && buffNotifyTimer <= 0){
             buffSelectionActive = false;
             selectedBuff = null;
-            buffOptions = [];
         }
         return;
     }
 
-    // 更新动画（在draw中更新，因为不在update中处理）
-    const animDt = 1/60; // 近似帧率
-    buffAnimTimer += animDt;
+    // 顶部横幅通知（不遮挡游戏，醒目提示）
+    const bannerH = 80;
+    const bannerY = screenH/2 - bannerH/2;
+    const fadeAlpha = Math.min(1, buffNotifyTimer * 2); // 淡出效果
 
-    const rollingDuration = 1.8; // 滚动阶段持续1.8秒
-    const settledDelay = 0.5; // 选中后等待0.5秒再应用
-
-    if(buffAnimPhase === 'rolling'){
-        // 滚动高亮：逐渐减速
-        const progress = Math.min(buffAnimTimer / rollingDuration, 1);
-        // 快速切换，逐渐变慢
-        const speed = 12 * (1 - progress * progress); // 从快到慢
-        const totalSteps = Math.floor(buffAnimTimer * (12 - 10 * progress));
-        buffAnimHighlight = totalSteps % 3;
-        if(progress >= 1){
-            buffAnimPhase = 'settled';
-            buffAnimTimer = 0;
-            buffAnimHighlight = buffAnimWinIndex; // 锁定到中奖项
-        }
-    } else if(buffAnimPhase === 'settled'){
-        buffAnimHighlight = buffAnimWinIndex;
-        if(buffAnimTimer >= settledDelay && !buffAnimApplied){
-            // 应用buff
-            selectedBuff.apply();
-            playerLevel++;
-            buffAnimApplied = true;
-            buffAnimPhase = 'display';
-            buffAnimTimer = 0;
-            addFloatingText(player.x,player.y-60,`🎉 守城成功！获得 ${selectedBuff.name}`,'#FFD700');
-            for(let j=0;j<20;j++) addParticle(player.x+randRange(-30,30),player.y+randRange(-30,30),'#FFD700',1,3);
-        }
-    }
-    // display阶段：继续显示结果直到buffNotifyTimer耗尽
-
-    const fadeAlpha = Math.min(1, buffNotifyTimer * 2);
     ctx.save();
     ctx.globalAlpha = fadeAlpha;
 
-    // ★ 面板跟随角色上方，不遮挡角色 ★
-    const playerScreenX = player.x - camera.x;
-    const playerScreenY = (player.y - camera.y) * ISO.Y_SCALE;
-    const panelW = 260; // 紧凑面板
-    const panelH = 130;
-    // 面板底部在角色头顶上方，加浮动跳动效果
-    const floatOffset = Math.sin(performance.now() / 400) * 4; // 上下浮动
-    let panelX = playerScreenX - panelW / 2;
-    let panelY = playerScreenY - 60 - panelH + floatOffset; // 60px在角色上方
-
-    // 防止面板超出屏幕边界
-    panelX = clamp(panelX, 8, screenW - panelW - 8);
-    panelY = clamp(panelY, 8, screenH - panelH - 8);
-
-    // 暗色半透明面板
-    const grad = ctx.createLinearGradient(panelX, panelY, panelX, panelY + panelH);
-    grad.addColorStop(0, 'rgba(10,15,40,0.88)');
-    grad.addColorStop(1, 'rgba(15,20,50,0.88)');
+    // 半透明横幅背景
+    const grad = ctx.createLinearGradient(0, bannerY, 0, bannerY + bannerH);
+    grad.addColorStop(0, 'rgba(10,15,40,0.0)');
+    grad.addColorStop(0.2, 'rgba(10,15,40,0.85)');
+    grad.addColorStop(0.8, 'rgba(10,15,40,0.85)');
+    grad.addColorStop(1, 'rgba(10,15,40,0.0)');
     ctx.fillStyle = grad;
-    roundRect(ctx, panelX, panelY, panelW, panelH, 12);
-    ctx.fill();
+    ctx.fillRect(0, bannerY, screenW, bannerH);
 
-    // 金色边框
+    // 金色装饰线
     ctx.strokeStyle = '#FFD700';
     ctx.lineWidth = 2;
-    roundRect(ctx, panelX, panelY, panelW, panelH, 12);
-    ctx.stroke();
-
-    // 小三角指向角色
-    const triX = clamp(playerScreenX, panelX + 20, panelX + panelW - 20);
-    ctx.fillStyle = 'rgba(10,15,40,0.88)';
-    ctx.beginPath();
-    ctx.moveTo(triX - 8, panelY + panelH);
-    ctx.lineTo(triX, panelY + panelH + 10);
-    ctx.lineTo(triX + 8, panelY + panelH);
-    ctx.closePath();
-    ctx.fill();
-    ctx.strokeStyle = '#FFD700';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(triX - 8, panelY + panelH);
-    ctx.lineTo(triX, panelY + panelH + 10);
-    ctx.lineTo(triX + 8, panelY + panelH);
-    ctx.stroke();
+    ctx.globalAlpha = fadeAlpha * 0.6;
+    ctx.beginPath(); ctx.moveTo(screenW*0.15, bannerY+12); ctx.lineTo(screenW*0.85, bannerY+12); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(screenW*0.15, bannerY+bannerH-12); ctx.lineTo(screenW*0.85, bannerY+bannerH-12); ctx.stroke();
+    ctx.globalAlpha = fadeAlpha;
 
     // 标题
-    const centerX = panelX + panelW / 2;
     ctx.textAlign = 'center';
     ctx.fillStyle = '#FFD700';
-    ctx.font = 'bold 13px "Segoe UI",Arial';
+    ctx.font = 'bold 20px "Segoe UI",Arial';
     ctx.shadowColor = 'rgba(255,215,0,0.6)';
-    ctx.shadowBlur = 8;
-    const titleText = buffAnimPhase === 'display' ? `🎉 守城胜利！Lv.${playerLevel}` : '🎰 抽取奖励...';
-    ctx.fillText(titleText, centerX, panelY + 18);
+    ctx.shadowBlur = 10;
+    ctx.fillText(`⬆ 守城胜利！Lv.${playerLevel}`, screenW/2, bannerY + 32);
     ctx.shadowBlur = 0;
 
-    // 3个候选卡片（紧凑布局）
-    const cardGap = 6;
-    const cardW = (panelW - 24 - cardGap * 2) / 3;
-    const cardH = 70;
-    const cardY = panelY + 28;
-    const startX = panelX + 12;
+    // 获得的 buff 信息
+    ctx.fillStyle = '#E8F0FF';
+    ctx.font = 'bold 18px "Segoe UI",Arial';
+    ctx.fillText(`获得: ${selectedBuff.name}`, screenW/2, bannerY + 55);
 
-    for(let i = 0; i < 3; i++){
-        const buff = buffOptions[i];
-        const cx = startX + i * (cardW + cardGap);
-        const isHighlighted = (buffAnimHighlight === i);
-        const isWinner = (buffAnimPhase === 'display' && i === buffAnimWinIndex);
-
-        // 卡片背景
-        if(isWinner){
-            ctx.fillStyle = 'rgba(255,215,0,0.25)';
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.fill();
-            ctx.strokeStyle = '#FFD700';
-            ctx.lineWidth = 2;
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.stroke();
-            ctx.save();
-            ctx.globalAlpha = fadeAlpha * (0.3 + Math.sin(performance.now()/200)*0.15);
-            ctx.shadowColor = '#FFD700';
-            ctx.shadowBlur = 15;
-            ctx.strokeStyle = '#FFD700';
-            ctx.lineWidth = 2;
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.stroke();
-            ctx.restore();
-            ctx.globalAlpha = fadeAlpha;
-        } else if(isHighlighted && buffAnimPhase === 'rolling'){
-            ctx.fillStyle = 'rgba(100,180,255,0.2)';
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.fill();
-            ctx.strokeStyle = '#4FC3F7';
-            ctx.lineWidth = 2;
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.stroke();
-        } else if(isHighlighted && buffAnimPhase === 'settled'){
-            const pulse = 0.5 + Math.sin(performance.now()/150)*0.5;
-            ctx.fillStyle = `rgba(255,215,0,${0.15 + pulse*0.1})`;
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.fill();
-            ctx.strokeStyle = '#FFD700';
-            ctx.lineWidth = 2;
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.stroke();
-        } else {
-            ctx.fillStyle = 'rgba(40,50,80,0.6)';
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.fill();
-            ctx.strokeStyle = 'rgba(100,120,160,0.4)';
-            ctx.lineWidth = 1;
-            roundRect(ctx, cx, cardY, cardW, cardH, 8);
-            ctx.stroke();
-        }
-
-        // buff名称
-        const dimmed = (buffAnimPhase === 'display' && i !== buffAnimWinIndex);
-        ctx.globalAlpha = dimmed ? fadeAlpha * 0.4 : fadeAlpha;
-        ctx.textAlign = 'center';
-        ctx.fillStyle = isWinner ? '#FFD700' : '#E8F0FF';
-        ctx.font = 'bold 11px "Segoe UI",Arial';
-        ctx.fillText(buff.name, cx + cardW/2, cardY + 28);
-
-        // buff描述
-        ctx.fillStyle = isWinner ? '#4CFF6C' : '#8899cc';
-        ctx.font = '10px "Segoe UI",Arial';
-        const descText = buff.desc.length > 8 ? buff.desc.substring(0,8)+'...' : buff.desc;
-        ctx.fillText(descText, cx + cardW/2, cardY + 44);
-
-        // 中奖标记
-        if(isWinner){
-            ctx.fillStyle = '#FFD700';
-            ctx.font = 'bold 13px "Segoe UI",Arial';
-            ctx.fillText('★ 获得！', cx + cardW/2, cardY + 62);
-        }
-        ctx.globalAlpha = fadeAlpha;
-    }
-
-    // 底部提示
-    if(buffAnimPhase === 'display' && selectedBuff){
-        ctx.textAlign = 'center';
-        ctx.fillStyle = '#4CFF6C';
-        ctx.font = 'bold 10px "Segoe UI",Arial';
-        ctx.fillText(`${selectedBuff.name}: ${selectedBuff.desc}`, centerX, panelY + panelH - 6);
-    }
+    // buff 描述
+    ctx.fillStyle = '#4CFF6C';
+    ctx.font = '14px "Segoe UI",Arial';
+    ctx.fillText(selectedBuff.desc, screenW/2, bannerY + 72);
 
     ctx.restore();
 }
@@ -3857,7 +3705,7 @@ function draw(){
 }
 
 function endGame(){gameState='over';}
-function restartGame(){CONFIG.MAP_WIDTH=1600;CONFIG.MAP_HEIGHT=1600;CONFIG.HOME_RADIUS=240;CONFIG.PLAYER_ATK_CD=0.55;resourceDeposits=[];window._guardianEnemies=[];playerLevel=0;buffSelectionActive=false;buffOptions=[];selectedBuff=null;buffNotifyTimer=0;buffAnimPhase='rolling';buffAnimTimer=0;buffAnimHighlight=0;buffAnimWinIndex=0;buffAnimApplied=false;enemyCamps=[];raidWarning=0;raidWarningText='';siegeWaveTotalEnemies=0;siegeWaveKilledEnemies=0;siegeWaveActive=false;homeHitFlash=0;homeHitWarningText='';homeHitWarningTimer=0;generateMap();spawnEntities();resourceRespawnTimer=0;enemyRespawnTimer=0;gameState='playing';}
+function restartGame(){CONFIG.MAP_WIDTH=1600;CONFIG.MAP_HEIGHT=1600;CONFIG.HOME_RADIUS=240;CONFIG.PLAYER_ATK_CD=0.3;resourceDeposits=[];window._guardianEnemies=[];playerLevel=0;buffSelectionActive=false;buffOptions=[];selectedBuff=null;buffNotifyTimer=0;enemyCamps=[];raidWarning=0;raidWarningText='';siegeWaveTotalEnemies=0;siegeWaveKilledEnemies=0;homeHitFlash=0;homeHitWarningText='';homeHitWarningTimer=0;generateMap();spawnEntities();resourceRespawnTimer=0;enemyRespawnTimer=0;gameState='playing';}
 
 function init(){
     canvas=document.getElementById('gameCanvas');ctx=canvas.getContext('2d');
